@@ -276,7 +276,7 @@ typedef struct {
 } CurvatureSteeringState;
 
 #define TOYOTA_TSS3_08A_LEN 28U  // without the SecOC trailer
-#define TOYOTA_TSS3_APPROVED_LEN 4U
+#define TOYOTA_TSS3_APPROVED_LEN 8U  // more than openpilot signs while a request waits to be published, also after lost responses
 #define TOYOTA_TSS3_STOCK_08A_HISTORY 2U
 
 typedef struct {

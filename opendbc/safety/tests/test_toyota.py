@@ -721,6 +721,19 @@ class TestToyotaTss3SafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyT
     self.assertTrue(self._publish(request))
     self.assertFalse(self._publish(request))
 
+  def test_publish_after_lost_responses(self):
+    # openpilot holds a signed request back after a lost response, and signs more in the meantime. all of them stay approved
+    self._refresh_stock_08a(arm=True)
+    generations = [self._application(request_sequence=i + 1) for i in range(9)]
+    for i, request in enumerate(generations):
+      self.safety.set_timer(i * 10_000)
+      self.assertTrue(self._request(request))
+    for request in generations[1:]:
+      self.assertTrue(self._publish(request))
+      self.assertEqual(self.safety.safety_fwd_hook(2, 0x08A), -1)
+
+    self.assertFalse(self._publish(generations[0]))  # the 9th took its place
+
   def test_approval_expires(self):
     self._refresh_stock_08a(arm=True)
     request = self._application()
