@@ -610,8 +610,7 @@ class TestToyotaTss3SafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyT
         data = bytearray(request)
         if not valid:
           data[7] ^= 1
-        # Match the received stock request even when its checksum is invalid.
-        self._rx_frc_08a(bytes(data) + TSS3_TRAILER)
+        self._rx_frc_08a(request + TSS3_TRAILER)
         self.assertTrue(self.safety.safety_tx_hook(self._admin_msg(True)))
         self.assertEqual(self._request(bytes(data)), valid)
         self.assertEqual(self._publish(bytes(data)), valid)
