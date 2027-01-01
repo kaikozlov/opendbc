@@ -1,4 +1,5 @@
 import copy
+import math
 
 from opendbc.car import CanData
 from opendbc.car.crc import CRC16_XMODEM
@@ -78,21 +79,9 @@ def create_tss3_brake_cancel_command(packer, stock_brake, bus):
   return packer.make_can_msg("BRAKE_MODULE", bus, values)
 
 
-def create_tss3_control_request_values(stock_request, lat_active: bool, angle_raw: int, long_active: bool, accel: float,
-                                       set_speed_kph: float, request_sequence: int):
-  """CONTROL_REQUEST signals, with stock longitudinal only the lateral request and sequence of the FRC's are replaced."""
-  lateral = {
-    "LATERAL_REQUEST_PINION_ANGLE": angle_raw * 0.001000121519,
-    "LATERAL_REQUEST_ID": 11 if lat_active else 0,  # LTA/LCA
-    "LATERAL_ASSIST_GAIN": 1.0 if lat_active else 0.5,
-    "LATERAL_DAMPING_GAIN": 0,
-    "REQUEST_SEQUENCE": request_sequence,
-  }
-  if stock_request is not None:
-    return {**stock_request, **lateral}
-
-  accel = accel if long_active else 0.0
-  return {
+def create_tss3_control_request(packer, bus: int, stock_request, lat_active: bool, angle: float, accel: float, set_speed_kph: float, frame: int):
+  """CONTROL_REQUEST without the SecOC trailer, with stock longitudinal only the lateral request and sequence of the FRC's are replaced."""
+  values = stock_request or {
     "CRUISE_OPERATING_LATCH": 1,
     "SET_ME_1": 1,
     "LONGITUDINAL_REQUEST_ID_UPPER": 11,
@@ -104,27 +93,14 @@ def create_tss3_control_request_values(stock_request, lat_active: bool, angle_ra
     "SET_ME_X7FFF_2": 0x7FFF,
     "CRUISE_STATE_MIRROR": 1,  # native 0x40 policy; exact OEM meaning is unconfirmed
     "CRUISE_REQUEST_ACTIVE": 1,
-    **lateral,
   }
-
-
-def create_tss3_signer_requests(packer, bus: int, signer_sequence: int, application: bytes):
-  # four fragments of the 28-byte request, headers alternate the low and high nibble of the sequence
-  nibbles = (signer_sequence & 0xF, signer_sequence >> 4)
-  msgs = []
-  for fragment in range(4):
-    data = application[fragment * 7:(fragment + 1) * 7]
-    msgs.append(packer.make_can_msg("SIGNER_REQUEST", bus, {
-      "HEADER": 0x80 | (fragment << 4) | nibbles[fragment % 2],
-      "DATA_1": int.from_bytes(data[:3], "big"),
-      "DATA_2": int.from_bytes(data[3:], "big"),
-    }))
-  return msgs
-
-
-def create_tss3_signer_arm(packer, bus: int, arm: bool):
-  # arm: panda publishes openpilot's CONTROL_REQUEST instead of the FRC's, release: the FRC's again
-  return packer.make_can_msg("SIGNER_REQUEST", bus, {"HEADER": 0x07, "DATA_1": 0xC9A800 | int(arm)})
+  return packer.make_can_msg("CONTROL_REQUEST", bus, values | {
+    "LATERAL_REQUEST_PINION_ANGLE": math.radians(angle),
+    "LATERAL_REQUEST_ID": 11 if lat_active else 0,  # LTA/LCA
+    "LATERAL_ASSIST_GAIN": 1.0 if lat_active else 0.5,
+    "LATERAL_DAMPING_GAIN": 0,
+    "REQUEST_SEQUENCE": frame % 64,
+  })
 
 
 def create_tss3_cruise_display(bus: int, active: bool, initialized: bool, set_speed: int, distance: int) -> CanData:

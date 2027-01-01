@@ -10,8 +10,7 @@ from opendbc.car.common.pid import PIDController
 from opendbc.car.secoc import add_mac, build_sync_mac
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.toyota import toyotacan
-from opendbc.car.toyota.tss3 import TSS3_CHASSIS_BUS, TSS3_SOURCE_BUS, SignerTransport
-from opendbc.car.toyota.values import CAR, CarControllerParams, ToyotaFlags
+from opendbc.car.toyota.values import CAR, CarControllerParams, ToyotaFlags, TSS3_CHASSIS_BUS, TSS3_SOURCE_BUS
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.can import CANPacker
 
@@ -89,27 +88,31 @@ class CarController(CarControllerBase):
     self.secoc_prev_reset_counter = 0
 
     if self.CP.flags & ToyotaFlags.TSS3:
-      self.signer = SignerTransport(self.packer, stock_longitudinal=not self.CP.openpilotLongitudinalControl)
+      self.secoc_request_message_counter = 0
+      self.tss3_request_sent = False
       # Vehicle model used for lateral limiting
       self.VM = VehicleModel(get_safety_CP())
 
-  def update_tss3(self, CC, CS, now_nanos):
+  def update_tss3(self, CC, CS):
     actuators = CC.actuators
     hud_control = CC.hudControl
+    can_sends = []
+
+    # *** handle secoc reset counter increase ***
+    if CS.secoc_synchronization['RESET_CNT'] != self.secoc_prev_reset_counter:
+      self.secoc_request_message_counter = 0
+      self.secoc_prev_reset_counter = CS.secoc_synchronization['RESET_CNT']
+
     # panda forwards the FRC's CONTROL_REQUEST while it requests PCS braking
-    enabled = CC.enabled and not CS.tss3_stock_pcs
-    can_sends = self.signer.receive(CS, enabled, now_nanos)
+    send_request = CC.enabled and not CS.tss3_stock_pcs
 
     # *** steer angle ***
     measured_angle = CS.out.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
     # the FRC cancels cruise if lateral stays active while the driver turns the wheel past what we can command
-    lat_active = CC.latActive and abs(measured_angle) < self.params.ANGLE_LIMITS.STEER_ANGLE_MAX
-    # only advance the rate limit when a new request will be signed, like panda
-    if not CC.enabled or self.signer.request_due(CS, enabled, now_nanos):
-      if self.signer.angle_reference_reset(now_nanos):
-        self.last_angle = measured_angle
-      self.last_angle = apply_steer_angle_limits_vm(actuators.steeringAngleDeg + CS.out.steeringAngleOffsetDeg, self.last_angle,
-                                                    CS.out.vEgoRaw, measured_angle, lat_active, self.params, self.VM)
+    # the first request is inactive, so panda's rate limit starts from the same angle as ours
+    lat_active = CC.latActive and send_request and self.tss3_request_sent and abs(measured_angle) < self.params.ANGLE_LIMITS.STEER_ANGLE_MAX
+    self.last_angle = apply_steer_angle_limits_vm(actuators.steeringAngleDeg + CS.out.steeringAngleOffsetDeg, self.last_angle,
+                                                  CS.out.vEgoRaw, measured_angle, lat_active, self.params, self.VM)
 
     # *** gas and brake ***
     long_active = self.CP.openpilotLongitudinalControl and CC.longActive
@@ -117,11 +120,18 @@ class CarController(CarControllerBase):
 
     set_speed_kph = hud_control.setSpeed * CV.MS_TO_KPH
     set_speed_valid = 0 < set_speed_kph < 250
-    can_sends.extend(self.signer.send(CS, enabled, lat_active, self.last_angle, long_active, self.accel,
-                                      set_speed_kph if set_speed_valid else 0.0, now_nanos))
-    if not CC.enabled and self.frame % 100 == 0:
-      can_sends.extend(self.signer.probe(CS, self.last_angle, now_nanos))
-    CS.tss3_signer_available = self.signer.available
+    if send_request:
+      # the VMC only accepts increasing counters between resets, so continue from the FRC's requests
+      self.secoc_request_message_counter = max(self.secoc_request_message_counter, CS.tss3_stock_control_request_count) + 1
+      stock_request = CS.tss3_stock_control_request if not self.CP.openpilotLongitudinalControl else None
+      control_request = toyotacan.create_tss3_control_request(self.packer, TSS3_CHASSIS_BUS, stock_request, lat_active, self.last_angle, self.accel,
+                                                              set_speed_kph if set_speed_valid else 0.0, self.frame)
+      can_sends.append(add_mac(self.secoc_key,
+                               int(CS.secoc_synchronization['TRIP_CNT']),
+                               int(CS.secoc_synchronization['RESET_CNT']),
+                               self.secoc_request_message_counter,
+                               control_request))
+    self.tss3_request_sent = send_request
 
     if CC.cruiseControl.cancel:
       can_sends.append(toyotacan.create_tss3_brake_cancel_command(self.packer, CS.tss3_brake_module, TSS3_SOURCE_BUS))
@@ -159,7 +169,7 @@ class CarController(CarControllerBase):
 
   def update(self, CC, CS, now_nanos):
     if self.CP.flags & ToyotaFlags.TSS3:
-      return self.update_tss3(CC, CS, now_nanos)
+      return self.update_tss3(CC, CS)
 
     actuators = CC.actuators
     stopping = actuators.longControlState == LongCtrlState.stopping

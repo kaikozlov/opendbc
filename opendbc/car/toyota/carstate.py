@@ -5,8 +5,9 @@ from opendbc.car import Bus, DT_CTRL, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.common.filter_simple import FirstOrderFilter
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.toyota.tss3 import TSS3_CHASSIS_BUS, TSS3_SOURCE_BUS
-from opendbc.car.toyota.values import ToyotaFlags, CAR, DBC, STEER_THRESHOLD, EPS_SCALE, TSS3_STEER_DRIVER_TORQUE_THRESHOLD
+from opendbc.car.secoc import build_sync_mac
+from opendbc.car.toyota.values import ToyotaFlags, CAR, DBC, STEER_THRESHOLD, EPS_SCALE, TSS3_CHASSIS_BUS, TSS3_SOURCE_BUS, \
+                                      TSS3_STEER_DRIVER_TORQUE_THRESHOLD
 
 ButtonType = structs.CarState.ButtonEvent.Type
 SteerControlType = structs.CarParams.SteerControlType
@@ -56,12 +57,10 @@ class CarState(CarStateBase):
     self.secoc_synchronization = None
     self.tss3_brake_module = {}
     self.tss3_lkas_hud = {}
+    self.tss3_secoc_key_valid = False
     self.tss3_stock_control_request = None
+    self.tss3_stock_control_request_count = 0
     self.tss3_stock_pcs = False
-    self.tss3_signer_responses = []
-    self.tss3_signer_available = False
-    self.tss3_signer_request_rejected = False
-    self.tss3_control_request_rejected = False
     self.tss3_request_loss_frames = 0
     self.tss3_acc_faulted = False
 
@@ -81,22 +80,22 @@ class CarState(CarStateBase):
       ret.steeringAngleOffsetDeg = self.angle_offset.x
       ret.steeringAngleDeg = angle - self.angle_offset.x
 
-  def _update_tss3(self, ret, cp, cp_cam, cp_rejected) -> structs.CarState:
-    # SecOC signer
-    ret.signerUnavailable = not self.tss3_signer_available
-    responses = cp.vl_all["SIGNER_RESPONSE"]
-    self.tss3_signer_responses = [{sig: vals[i] for sig, vals in responses.items()} for i in range(len(responses["SIGNER_SEQUENCE"]))]
+  def _update_tss3(self, ret, cp, cp_cam) -> structs.CarState:
+    sync = cp.vl["SECOC_SYNCHRONIZATION"]
+    if self.secoc_synchronization is None or sync["RESET_CNT"] != self.secoc_synchronization["RESET_CNT"]:
+      self.tss3_secoc_key_valid = build_sync_mac(self.secoc_key, int(sync["TRIP_CNT"]), int(sync["RESET_CNT"])) == int(sync["AUTHENTICATOR"])
+      self.tss3_stock_control_request_count = 0
+    self.secoc_synchronization = copy.copy(sync)
     self.tss3_stock_control_request = copy.copy(cp_cam.vl["CONTROL_REQUEST"])
-    # panda checks the request on the last fragment
-    self.tss3_signer_request_rejected = any(int(header) >> 4 == 0xB for header in cp_rejected.vl_all["SIGNER_REQUEST"]["HEADER"])
-    self.tss3_control_request_rejected = len(cp_rejected.vl_all["CONTROL_REQUEST"]["REQUEST_SEQUENCE"]) > 0
+    self.tss3_stock_control_request_count += len(cp_cam.vl_all["CONTROL_REQUEST"]["MSG_CNT_LOWER"])
 
     self.tss3_brake_module = copy.copy(cp.vl["BRAKE_MODULE"])
     if cp_cam.vl_all["LKAS_HUD"]["LTA_MODE"]:
       self.tss3_lkas_hud = copy.copy(cp_cam.vl["LKAS_HUD"])
     ret.vEgoCluster = cp.vl["BODY_CONTROL_STATE_2"]["UI_SPEED"] * CV.KPH_TO_MS
     ret.seatbeltUnlatched = cp.vl["SEATBELT_STATUS"]["SEATBELT_DRIVER_UNLATCHED"] != 0
-    ret.carNotReady = cp.vl["READY_STATUS"]["READY_STATUS"] == 0
+    # a cruise fault latches until restart if the VMC rejects our CONTROL_REQUEST, so don't engage without the right key
+    ret.carNotReady = cp.vl["READY_STATUS"]["READY_STATUS"] == 0 or not self.tss3_secoc_key_valid
 
     steer_angle_valid = cp.vl["EPS_STATUS"]["STEER_ANGLE_STATUS"] == 1
     if steer_angle_valid:
@@ -211,7 +210,7 @@ class CarState(CarStateBase):
       ret.rightBlindspot = (cp_bsm.vl["BSM"]["R_ADJACENT"] == 1) or (cp_bsm.vl["BSM"]["R_APPROACHING"] == 1)
 
     if self.CP.flags & ToyotaFlags.TSS3:
-      return self._update_tss3(ret, cp, cp_cam, can_parsers[Bus.loopback])
+      return self._update_tss3(ret, cp, cp_cam)
 
     if not self.CP.flags & ToyotaFlags.SECOC.value:
       self.gvc = cp.vl["VSC1S07"]["GVC"]
@@ -318,17 +317,9 @@ class CarState(CarStateBase):
       ("BLINKERS_STATE", float('nan')),
     ]
     if CP.flags & ToyotaFlags.TSS3:
-      pt_messages.append(("SIGNER_RESPONSE", float('nan')))
-      cam_messages = [("LKAS_HUD", 1)]
-      rejected_messages = [
-        ("CONTROL_REQUEST", float('nan')),
-        ("SIGNER_REQUEST", float('nan')),
-      ]
       return {
         Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, TSS3_CHASSIS_BUS),
-        Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_messages, TSS3_SOURCE_BUS),
-        # frames panda rejected are echoed back on bus + 192
-        Bus.loopback: CANParser(DBC[CP.carFingerprint][Bus.pt], rejected_messages, TSS3_CHASSIS_BUS + 192),
+        Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [("LKAS_HUD", 1)], TSS3_SOURCE_BUS),
       }
 
     return {

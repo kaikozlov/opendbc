@@ -1,17 +1,19 @@
 import unittest
-from types import SimpleNamespace
+
+from Crypto.Cipher import AES
+from Crypto.Hash import CMAC
 
 from opendbc.can import CANPacker, CANParser
-from opendbc.car import Bus
+from opendbc.car import Bus, structs
+from opendbc.car.secoc import add_mac, build_sync_mac
 from opendbc.car.structs import CarParams
 from opendbc.car.fw_versions import build_fw_dict
 from opendbc.car.toyota.fingerprints import FW_VERSIONS
 from opendbc.car.toyota.interface import CarInterface
 from opendbc.car.toyota.radar_interface import TSS3_DIST_INVALID, TSS3_GEOMETRY_MSGS, TSS3_SLOTS, RadarInterface
-from opendbc.car.toyota.tss3 import SIGNER_MAX_PENDING, SIGNER_TIMEOUT_NS, TSS3_AUX_BUS, TSS3_CHASSIS_BUS, TSS3_SOURCE_BUS, \
-                                    SignerTransport
 from opendbc.car.toyota.values import CAR, DBC, ToyotaFlags, FW_QUERY_CONFIG, \
-                                      PLATFORM_CODE_ECUS, FUZZY_EXCLUDED_PLATFORMS, get_platform_codes, match_fw_to_car_fuzzy
+                                      PLATFORM_CODE_ECUS, FUZZY_EXCLUDED_PLATFORMS, TSS3_CHASSIS_BUS, TSS3_SOURCE_BUS, \
+                                      get_platform_codes, match_fw_to_car_fuzzy
 from opendbc.testing import fuzzy_test
 
 Ecu = CarParams.Ecu
@@ -33,26 +35,6 @@ MS = 1_000_000
 
 TSS3_EPS_STATUS = bytes.fromhex("000000ffc400201b00ffc0ff9e00003f22000000ff9e007000000000b96152f6")
 TSS3_STOCK_08A = bytes.fromhex("0000000880002d47fe462afe467fff007fffff35c000100064003c005db7797f")
-SIGNER_ARM, SIGNER_RELEASE = bytes.fromhex("07c9a80100000000"), bytes.fromhex("07c9a80000000000")
-SIGNER_TRAILER = {"MSG_CNT_LOWER": 1, "RESET_FLAG": 2, "AUTHENTICATOR": 0x1234567}
-
-
-def signer_state(responses=(), stock=None, can_valid=True, request_rejected=False, control_request_rejected=False):
-  return SimpleNamespace(out=SimpleNamespace(canValid=can_valid), tss3_signer_responses=list(responses),
-                         tss3_stock_control_request=stock, tss3_signer_request_rejected=request_rejected,
-                         tss3_control_request_rejected=control_request_rejected)
-
-
-def signer_response(seq, status=0):
-  return {"SERVICE_ID": 0xC9, "SIGNER_SEQUENCE": seq, "STATUS": status, "SIGNER_SEQUENCE_INVERTED": seq ^ 0xFF, **SIGNER_TRAILER}
-
-
-def signer_requests(sends):
-  return [(dat, bus) for addr, dat, bus in sends if addr == 0x777 and dat[0] >= 0x80]
-
-
-def published_requests(sends):
-  return [dat for addr, dat, _ in sends if addr == 0x08A]
 
 
 class TestToyotaInterfaces(unittest.TestCase):
@@ -216,146 +198,81 @@ class TestToyotaFingerprint(unittest.TestCase):
     assert platforms_with_shared_codes == FUZZY_EXCLUDED_PLATFORMS, (len(platforms_with_shared_codes), len(FW_VERSIONS))
 
 
-class TestToyotaTSS3SignerTransport(unittest.TestCase):
+class TestToyotaTSS3SecOc(unittest.TestCase):
+  KEY = bytes(range(16))
+  TRIP = 533
+
   def setUp(self):
     self.packer = CANPacker(TSS3_PT_DBC)
-    self.signer = SignerTransport(self.packer, stock_longitudinal=False)
+    self.set_interface(alpha_long=True)
+
+  def set_interface(self, alpha_long):
+    CP = CarInterface.get_params(CAR.TOYOTA_CAMRY_TSS3, {bus: {} for bus in range(8)}, [], alpha_long, False, False)
+    self.CI = CarInterface(CP)
+    self.CI.CS.secoc_key = self.CI.CC.secoc_key = self.KEY
     self.t = 1_000 * MS
+    self.step(enabled=False)  # the parsers subscribe to messages on the first read
 
-  def step(self, CS=None, enabled=True, angle=1.0, accel=0.5):
-    CS = CS or signer_state()
-    sends = self.signer.receive(CS, enabled, self.t)
-    sends += self.signer.send(CS, enabled, True, angle, True, accel, 70.0, self.t)
+  def sync_msg(self, reset, mac=None):
+    mac = build_sync_mac(self.KEY, self.TRIP, reset) if mac is None else mac
+    return self.packer.make_can_msg("SECOC_SYNCHRONIZATION", TSS3_CHASSIS_BUS, {"TRIP_CNT": self.TRIP, "RESET_CNT": reset, "AUTHENTICATOR": mac})
+
+  def step(self, msgs=(), enabled=True):
+    """Returns CarState and the CONTROL_REQUEST sent, if any."""
+    CS = self.CI.update([(self.t, list(msgs))])
+    CC = structs.CarControl()
+    CC.enabled = CC.latActive = CC.longActive = enabled
+    _, sends = self.CI.apply(CC.as_reader(), self.t)
     self.t += 10 * MS
-    return sends
+    requests = [dat for addr, dat, bus in sends if addr == 0x08A and bus == TSS3_CHASSIS_BUS]
+    assert len(requests) <= 1
+    return CS, requests[0] if requests else None
 
-  def test_probe_health_timeout_and_recovery(self):
-    CS = signer_state()
-    self.assertFalse(self.signer.available)
-    self.signer.probe(CS, 1.0, self.t)
-    self.signer.receive(signer_state([signer_response(1)]), False, self.t + 20 * MS)
-    self.assertTrue(self.signer.available)
+  def assert_signed(self, request, reset, message_counter):
+    self.assertEqual(request, add_mac(self.KEY, self.TRIP, reset, message_counter, (0x08A, request, 0))[1])
 
-    self.t += 1_000 * MS
-    self.assertTrue(signer_requests(self.signer.probe(CS, 1.0, self.t)))
-    self.signer.receive(CS, False, self.t + SIGNER_TIMEOUT_NS + 1)
-    self.assertFalse(self.signer.available)
-    self.signer.receive(signer_state([signer_response(2)]), False, self.t + SIGNER_TIMEOUT_NS + 2)
-    self.assertFalse(self.signer.available)
+  def test_control_request_mac(self):
+    # authenticated data of a CONTROL_REQUEST sent by a 2026 Camry, whose MAC was reproduced with the car's key
+    data = bytes.fromhex("008a0000000080000012ffae00ffae7fff007fff004000000000000035000215013110c4")
+    mac = CMAC.new(self.KEY, data, ciphermod=AES).hexdigest()[:7]
+    signed = add_mac(self.KEY, self.TRIP, 4881, 12, (0x08A, data[2:30] + bytes(4), 0))
+    self.assertEqual(signed, (0x08A, data[2:30] + bytes.fromhex("1" + mac), 0))
 
-    self.t += 1_000 * MS
-    self.signer.probe(CS, 1.0, self.t)
-    self.signer.receive(signer_state([signer_response(3)]), False, self.t + 20 * MS)
-    self.assertTrue(self.signer.available)
+  def test_wrong_key(self):
+    ready = self.packer.make_can_msg("READY_STATUS", TSS3_CHASSIS_BUS, {"READY_STATUS": 1})
+    self.assertTrue(self.step([ready], enabled=False)[0].carNotReady)
+    self.assertFalse(self.step([self.sync_msg(1)], enabled=False)[0].carNotReady)
+    self.assertTrue(self.step([self.sync_msg(2, mac=0)], enabled=False)[0].carNotReady)
 
-  def test_probe_result_is_not_published_on_engagement(self):
-    self.signer.probe(signer_state(), 1.0, self.t)
-    self.signer.receive(signer_state([signer_response(1)]), False, self.t + 20 * MS)
-    self.t += 1_000 * MS
-    self.signer.probe(signer_state(), 1.0, self.t)
-    self.t += 20 * MS
-    sends = self.step(signer_state([signer_response(2)]))
-    self.assertEqual(published_requests(sends), [])
-    self.assertFalse(self.signer.active)
-    sends = self.step(signer_state([signer_response(3)]))
-    self.assertEqual(len(published_requests(sends)), 1)
-    self.assertTrue(self.signer.available)
+  def test_message_counter(self):
+    frc = (0x08A, TSS3_STOCK_08A, TSS3_SOURCE_BUS)
+    self.assertIsNone(self.step([self.sync_msg(7)], enabled=False)[1])
+    for _ in range(5):
+      self.assertIsNone(self.step([frc], enabled=False)[1])
 
-  def test_request_fragments_and_signed_publication(self):
-    sends = self.step()
-    fragments = signer_requests(sends)
-    self.assertEqual([dat[0] for dat, _ in fragments], [0x81, 0x90, 0xA1, 0xB0])
-    self.assertTrue(all(bus == TSS3_CHASSIS_BUS for _, bus in fragments))
-    application = b"".join(dat[1:] for dat, _ in fragments)
+    # continue from the FRC's counter, and count up from 1 after each reset
+    self.assert_signed(self.step()[1], 7, 6)
+    self.assert_signed(self.step([frc])[1], 7, 7)
+    self.assert_signed(self.step([self.sync_msg(8)])[1], 8, 1)
+    self.assert_signed(self.step([self.sync_msg(8)])[1], 8, 2)
 
-    sends = self.step(signer_state([signer_response(1)]))
-    self.assertEqual(sends[0], (0x777, SIGNER_ARM, TSS3_AUX_BUS))
-    frame = published_requests(sends)[0]
-    self.assertEqual(frame[:28], application)
-    parser = CANParser(TSS3_PT_DBC, [("CONTROL_REQUEST", float("nan"))], TSS3_CHASSIS_BUS)
-    parser.update([(0, [(0x08A, frame, TSS3_CHASSIS_BUS)])])
-    self.assertEqual({s: parser.vl["CONTROL_REQUEST"][s] for s in SIGNER_TRAILER}, SIGNER_TRAILER)
-    self.assertEqual(parser.vl["CONTROL_REQUEST"]["LATERAL_REQUEST_ID"], 11)
-    self.assertAlmostEqual(parser.vl["CONTROL_REQUEST"]["LONGITUDINAL_REQUEST_ACCEL_UPPER"], 0.5)
+  def test_frc_pcs_request(self):
+    parser = CANParser(TSS3_PT_DBC, [("CONTROL_REQUEST", float("nan"))], TSS3_SOURCE_BUS)
+    parser.update([(0, [(0x08A, TSS3_STOCK_08A, TSS3_SOURCE_BUS)])])
+    pcs = self.packer.make_can_msg("CONTROL_REQUEST", TSS3_SOURCE_BUS, parser.vl["CONTROL_REQUEST"] | {"PCS_BRAKE_REQUEST": 1})
+    self.step([self.sync_msg(7)])
+    self.assertIsNone(self.step([pcs])[1])
+    self.assertIsNone(self.step()[1])
+
+    # lateral starts one request after taking over from the FRC
+    self.assertEqual([self.step([(0x08A, TSS3_STOCK_08A, TSS3_SOURCE_BUS)])[1][21] & 0x3F for _ in range(2)], [0, 11])
 
   def test_stock_longitudinal_only_replaces_lateral_fields_and_sequence(self):
-    stock_frame = TSS3_STOCK_08A
-    parser = CANParser(TSS3_PT_DBC, [("CONTROL_REQUEST", float("nan"))], TSS3_SOURCE_BUS)
-    parser.update([(0, [(0x08A, stock_frame, TSS3_SOURCE_BUS)])])
-    self.signer = SignerTransport(self.packer, stock_longitudinal=True)
-    stock = signer_state(stock=dict(parser.vl["CONTROL_REQUEST"]))
-    application = b"".join(dat[1:] for dat, _ in signer_requests(self.step(stock)))
-    for i, (ours, theirs) in enumerate(zip(application, stock_frame[:28], strict=True)):
+    self.set_interface(alpha_long=False)
+    request = self.step([self.sync_msg(7), (0x08A, TSS3_STOCK_08A, TSS3_SOURCE_BUS)])[1]
+    for i in range(28):
       mask = {18: 0, 19: 0, 24: 0, 25: 0, 21: 0xC0, 26: 0xC0}.get(i, 0xFF)  # as panda checks it
-      self.assertEqual(ours & mask, theirs & mask, i)
-
-  def test_pipeline_publishes_in_order_at_100hz(self):
-    for _ in range(SIGNER_MAX_PENDING + 2):
-      self.step()
-    self.assertEqual(len(self.signer.pending), SIGNER_MAX_PENDING)
-
-    sequences = []
-    for seq in range(1, 9):
-      frames = published_requests(self.step(signer_state([signer_response(seq)])))
-      self.assertEqual(len(frames), 1)
-      sequences.append(frames[0][26] & 0x3F)
-    self.assertEqual(sequences, list(range(8)))
-
-  def test_lost_response_drops_earlier_requests_and_keeps_request_timing(self):
-    self.step()
-    self.step()
-    # response for the second request, the first was lost
-    self.assertEqual(published_requests(self.step(signer_state([signer_response(2)])))[0][26] & 0x3F, 1)
-    self.assertNotIn(1, self.signer.pending)
-
-    self.step(signer_state([signer_response(3)]))
-    # request 4 was lost, request 5 is two steps after the last published and waits 20 ms
-    self.assertEqual(published_requests(self.step(signer_state([signer_response(5)]))), [])
-
-  def test_signer_error_and_invalid_responses_are_skipped(self):
-    self.step()
-    bad = dict(signer_response(1), SIGNER_SEQUENCE_INVERTED=0)
-    self.assertEqual(published_requests(self.step(signer_state([bad, signer_response(99)]))), [])
-    assert 1 in self.signer.pending
-    self.step(signer_state([signer_response(1, status=5)]))
-    self.assertNotIn(1, self.signer.pending)
-
-  def test_release_on_disable_invalid_can_and_timeout(self):
-    for release in ({"enabled": False}, {"CS": signer_state(can_valid=False)}):
-      with self.subTest(**{k: str(v) for k, v in release.items()}):
-        self.setUp()
-        self.step()
-        self.step(signer_state([signer_response(1)]))
-        sends = self.step(**release)
-        assert (0x777, SIGNER_RELEASE, TSS3_AUX_BUS) in sends
-        self.assertEqual((self.signer.active, len(self.signer.pending)), (False, 0))
-
-    self.setUp()
-    self.step()
-    self.step(signer_state([signer_response(1)]))
-    self.assertTrue(self.signer.available)
-    for _ in range(SIGNER_TIMEOUT_NS // (10 * MS) + 1):
-      sends = self.step()
-    assert (0x777, SIGNER_RELEASE, TSS3_AUX_BUS) in sends
-    self.assertFalse(self.signer.available)
-
-  def test_rejected_publication_releases_and_rearms(self):
-    self.step()
-    self.step()
-    self.step(signer_state([signer_response(1)]))
-    sends = self.step(signer_state([signer_response(2)], control_request_rejected=True))
-    self.assertEqual([dat for addr, dat, _ in sends if addr == 0x777 and dat[0] == 0x07], [SIGNER_RELEASE])
-    self.step()
-    assert (0x777, SIGNER_ARM, TSS3_AUX_BUS) in self.step(signer_state([signer_response(4)]))
-
-  def test_angle_reference_reset(self):
-    self.assertTrue(self.signer.angle_reference_reset(self.t))
-    self.step()
-    self.assertFalse(self.signer.angle_reference_reset(self.t))
-    self.step(signer_state(request_rejected=True))
-    self.assertTrue(self.signer.angle_reference_reset(self.t))
-    self.assertFalse(self.signer.angle_reference_reset(self.t))
-    self.assertTrue(self.signer.angle_reference_reset(self.t + 200 * MS))
+      self.assertEqual(request[i] & mask, TSS3_STOCK_08A[i] & mask, i)
 
 
 class TestToyotaTSS3RadarInterface(unittest.TestCase):

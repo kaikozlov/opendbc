@@ -38,8 +38,6 @@
   {0x183, 0, 8, .check_relay = true},  /* ACC_CONTROL_2 */ \
 
 #define TOYOTA_TSS3_TX_MSGS \
-  {0x777, 1, 8, .check_relay = false},  /* signer admin */ \
-  {0x777, 0, 8, .check_relay = false},  /* signer requests */ \
   {0x08A, 0, 32, .check_relay = true, .disable_static_blocking = true},  /* CONTROL_REQUEST */ \
   {0x412, 0, 8, .check_relay = true},  /* LKAS_HUD */ \
   {0x101, 2, 8, .check_relay = false},  /* BRAKE_MODULE cancel */ \
@@ -77,16 +75,16 @@
   {.msg = {{0x116, 0, 8, 42U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
   {.msg = {{0x101, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
 
-// TSS3: openpilot replaces the FRC's CONTROL_REQUEST (0x08A) while the EPS signer is armed.
-// Requests are checked when they are sent to the signer, and only approved requests can be published once signed.
+// TSS3: openpilot replaces the FRC's CONTROL_REQUEST (0x08A) while it is engaged.
 // The VMC in the brake ECU needs a continuous CONTROL_REQUEST: it sets CONTROL_RESULT.REQUEST_LOSS ~90 ms after the
-// last valid one and latches a cruise fault until restart if that persists for ~1 s.
+// last valid one and latches a cruise fault until restart if that persists for ~1 s. The FRC sends one every 25 ms, so
+// it's forwarded again 50 ms after openpilot's last.
 // PCS braking is requested in the FRC's CONTROL_REQUEST, so openpilot's is released for the FRC's to reach the VMC
 // untouched. Forwarding is decided before the RX hook sees a frame, so the first PCS request is still blocked (~25 ms
 // at 40 Hz), like Honda Nidec's stock AEB forwarding. Forwarding it too needs panda to pass the frame to the fwd hook
 // or run the RX hook first.
-#define TOYOTA_TSS3_08A_TIMEOUT_US 100000U
-#define TOYOTA_TSS3_FRAGMENT_LEN 7U
+#define TOYOTA_TSS3_TX_TIMEOUT_US 50000U
+#define TOYOTA_TSS3_STOCK_08A_TIMEOUT_US 100000U
 
 static uint8_t toyota_checksum(const uint8_t data[], uint32_t len, uint32_t addr) {
   uint8_t checksum = (uint8_t)addr + (uint8_t)(addr >> 8U) + (uint8_t)len;
@@ -137,14 +135,10 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
         for (uint8_t i = 0U; i < TOYOTA_TSS3_08A_LEN; i++) {
           safety.toyota_tss3.stock_08a[safety.toyota_tss3.stock_08a_idx][i] = msg->data[i];
         }
-        safety.toyota_tss3.stock_08a_last_ts = safety_ts;
-        safety.toyota_tss3.stock_08a_ts[safety.toyota_tss3.stock_08a_idx] = safety.toyota_tss3.stock_08a_last_ts;
+        safety.toyota_tss3.stock_08a_ts[safety.toyota_tss3.stock_08a_idx] = safety_ts;
         safety.toyota_tss3.stock_08a_idx++;
         if (safety.toyota_tss3.stock_08a_idx == TOYOTA_TSS3_STOCK_08A_HISTORY) {
           safety.toyota_tss3.stock_08a_idx = 0U;
-        }
-        if (safety.toyota_tss3.stock_08a_cnt < TOYOTA_TSS3_STOCK_08A_HISTORY) {
-          safety.toyota_tss3.stock_08a_cnt++;
         }
       }
 
@@ -261,11 +255,11 @@ static bool toyota_torque_over_limit(const struct sample_t *sample, const int li
   return safety_max_limit_check(sample->min, limit, -limit) && safety_max_limit_check(sample->max, limit, -limit);
 }
 
-static bool toyota_tss3_stock_08a_match(const uint8_t request[], uint32_t now) {
+static bool toyota_tss3_stock_08a_match(const uint8_t request[]) {
   // with stock longitudinal, only the lateral request and sequence of the latest FRC requests may change
   bool match = false;
-  for (uint8_t j = 0U; j < safety.toyota_tss3.stock_08a_cnt; j++) {
-    bool candidate = safety_get_ts_elapsed(now, safety.toyota_tss3.stock_08a_ts[j]) <= TOYOTA_TSS3_08A_TIMEOUT_US;
+  for (uint8_t j = 0U; j < TOYOTA_TSS3_STOCK_08A_HISTORY; j++) {
+    bool candidate = safety_get_ts_elapsed(safety_ts, safety.toyota_tss3.stock_08a_ts[j]) <= TOYOTA_TSS3_STOCK_08A_TIMEOUT_US;
     for (uint8_t i = 0U; i < TOYOTA_TSS3_08A_LEN; i++) {
       uint8_t mask = 0xFFU;
       if ((i == 18U) || (i == 19U) || (i == 24U) || (i == 25U)) {
@@ -291,7 +285,7 @@ static bool toyota_tss3_08a_match(const uint8_t request[]) {
          ((request[26] & 0xC0U) == 0U) && (request[27] == 0U);
 }
 
-static bool toyota_tss3_request_valid(const uint8_t request[], const LongitudinalLimits long_limits, uint32_t now) {
+static bool toyota_tss3_request_valid(const uint8_t request[], const LongitudinalLimits long_limits) {
   static const AngleSteeringLimits TOYOTA_TSS3_ANGLE_STEERING_LIMITS = {
     .max_angle = 1745,
     .angle_deg_to_can = 17.451171875F,  // 17870 / 1024
@@ -304,7 +298,7 @@ static bool toyota_tss3_request_valid(const uint8_t request[], const Longitudina
     .wheelbase = 2.82448F,
   };
 
-  bool valid = safety_setup.toyota_stock_longitudinal ? toyota_tss3_stock_08a_match(request, now) : toyota_tss3_08a_match(request);
+  bool valid = safety_setup.toyota_stock_longitudinal ? toyota_tss3_stock_08a_match(request) : toyota_tss3_08a_match(request);
 
   // CONTROL_REQUEST's Toyota checksum covers its first 8 bytes.
   valid = valid && (request[7] == toyota_checksum(request, 8, 0x8AU));
@@ -316,13 +310,10 @@ static bool toyota_tss3_request_valid(const uint8_t request[], const Longitudina
   valid = valid && (lat_active || lat_inactive) && (request[25] == 0U);
 
   if (valid) {
-    // requests are only sent while openpilot is engaged, start from the measured angle after a gap
-    if (safety_get_ts_elapsed(now, safety.toyota_tss3.last_request_ts) > TOYOTA_TSS3_08A_TIMEOUT_US) {
+    // start from the measured angle when taking over from the FRC
+    if (!safety.toyota_tss3.tx_active) {
       safety.desired_angle_last = safety_clamp_int(safety.angle_meas.values[0], -TOYOTA_TSS3_ANGLE_STEERING_LIMITS.max_angle,
                                         TOYOTA_TSS3_ANGLE_STEERING_LIMITS.max_angle);
-    }
-    if (safety.controls_allowed) {
-      safety.toyota_tss3.last_request_ts = now;
     }
 
     // LATERAL_REQUEST_PINION_ANGLE
@@ -349,99 +340,15 @@ static bool toyota_tss3_request_valid(const uint8_t request[], const Longitudina
   return valid;
 }
 
-static bool toyota_tss3_request_fragment(const CANPacket_t *msg, const LongitudinalLimits long_limits, uint32_t now) {
-  // the header's high nibble is the fragment index (8-B), the low nibble alternates the low and high sequence nibbles
-  const uint8_t fragment = (msg->data[0] >> 4U) & 0x3U;
-  const uint8_t seq_nibble = msg->data[0] & 0xFU;
-  bool valid = ((msg->data[0] & 0xC0U) == 0x80U) && ((fragment == 0U) || (fragment == safety.toyota_tss3.request_next_fragment));
-  valid = valid && ((fragment < 2U) || (seq_nibble == safety.toyota_tss3.request_seq[fragment - 2U]));
-
-  if (valid) {
-    if (fragment < 2U) {
-      safety.toyota_tss3.request_seq[fragment] = seq_nibble;
-    }
-    for (uint8_t i = 0U; i < TOYOTA_TSS3_FRAGMENT_LEN; i++) {
-      safety.toyota_tss3.request[(fragment * TOYOTA_TSS3_FRAGMENT_LEN) + i] = msg->data[i + 1U];
-    }
-    safety.toyota_tss3.request_next_fragment = fragment + 1U;
-  } else {
-    safety.toyota_tss3.request_next_fragment = 0U;
-  }
-
-  // the signer only signs complete requests, so the last fragment carries the check
-  if (valid && (fragment == 3U)) {
-    safety.toyota_tss3.request_next_fragment = 0U;
-    valid = toyota_tss3_request_valid(safety.toyota_tss3.request, long_limits, now);
-    if (valid) {
-      for (uint8_t i = 0U; i < TOYOTA_TSS3_08A_LEN; i++) {
-        safety.toyota_tss3.approved[safety.toyota_tss3.approved_idx][i] = safety.toyota_tss3.request[i];
-      }
-      safety.toyota_tss3.approved_ts[safety.toyota_tss3.approved_idx] = now;
-      safety.toyota_tss3.approved_valid[safety.toyota_tss3.approved_idx] = true;
-      safety.toyota_tss3.approved_idx++;
-      if (safety.toyota_tss3.approved_idx == TOYOTA_TSS3_APPROVED_LEN) {
-        safety.toyota_tss3.approved_idx = 0U;
-      }
-    }
-  }
-  return valid;
-}
-
-static bool toyota_tss3_publish_approved(const CANPacket_t *msg, uint32_t now) {
-  // each approved request can be published once
-  bool approved = false;
-  for (uint8_t j = 0U; j < TOYOTA_TSS3_APPROVED_LEN; j++) {
-    bool match = !approved && safety.toyota_tss3.approved_valid[j] &&
-                 (safety_get_ts_elapsed(now, safety.toyota_tss3.approved_ts[j]) <= TOYOTA_TSS3_08A_TIMEOUT_US);
-    for (uint8_t i = 0U; i < TOYOTA_TSS3_08A_LEN; i++) {
-      match = match && (msg->data[i] == safety.toyota_tss3.approved[j][i]);
-    }
-    if (match) {
-      approved = true;
-      safety.toyota_tss3.approved_valid[j] = false;
-    }
-  }
-  return approved;
-}
-
 static bool toyota_tss3_tx_hook(const CANPacket_t *msg, const LongitudinalLimits long_limits) {
   bool tx = true;
-  const uint32_t now = safety_ts;
 
-  // signer admin: arm or release openpilot's CONTROL_REQUEST
-  if (msg_matches(msg, 0x777U, 1U)) {
-    bool admin = (msg->data[0] == 7U) && (msg->data[1] == 0xC9U) && (msg->data[2] == 0xA8U) && (msg->data[3] <= 1U) &&
-                 (msg->data[4] == 0U) && (msg->data[5] == 0U) && (msg->data[6] == 0U) && (msg->data[7] == 0U);
-    if (!admin) {
-      tx = false;
-    } else if (msg->data[3] == 0U) {
-      safety.toyota_tss3.tx_active = false;
-    } else {
-      // with stock longitudinal, openpilot needs a recent FRC request to copy
-      bool stock_08a_recent = (safety.toyota_tss3.stock_08a_cnt > 0U) &&
-                              (safety_get_ts_elapsed(now, safety.toyota_tss3.stock_08a_last_ts) <= TOYOTA_TSS3_08A_TIMEOUT_US);
-      tx = !safety.toyota_tss3.stock_pcs && (!safety_setup.toyota_stock_longitudinal || stock_08a_recent);
-      if (tx) {
-        safety.toyota_tss3.tx_active = true;
-        safety.toyota_tss3.tx_last_ts = now;
-      }
-    }
-  }
-
-  // signer requests: four fragments of the unsigned CONTROL_REQUEST
-  if (msg_matches(msg, 0x777U, 0U)) {
-    tx = toyota_tss3_request_fragment(msg, long_limits, now);
-  }
-
-  // CONTROL_REQUEST with the SecOC trailer from the signer
+  // CONTROL_REQUEST, the SecOC trailer isn't checked
   if (msg_matches(msg, 0x8AU, 0U)) {
-    tx = safety.toyota_tss3.tx_active && toyota_tss3_publish_approved(msg, now);
-    if (tx) {
-      safety.toyota_tss3.tx_last_ts = now;
-    } else {
-      // the car always needs a CONTROL_REQUEST, forward the FRC's again
-      safety.toyota_tss3.tx_active = false;
-    }
+    tx = !safety.toyota_tss3.stock_pcs && toyota_tss3_request_valid(msg->data, long_limits);
+    // the car always needs a CONTROL_REQUEST, forward the FRC's again after a violation
+    safety.toyota_tss3.tx_active = tx;
+    safety.toyota_tss3.tx_last_ts = safety_ts;
   }
 
   // BRAKE_MODULE with only BRAKE_PRESSED set cancels stock cruise
@@ -644,7 +551,7 @@ static bool toyota_fwd_hook(int bus_num, int addr) {
     block = true;
   }
   if (safety.toyota_tss3.tx_active && (bus_num == 2) && (addr == 0x8A)) {
-    if (safety_get_ts_elapsed(safety_ts, safety.toyota_tss3.tx_last_ts) > TOYOTA_TSS3_08A_TIMEOUT_US) {
+    if (safety_get_ts_elapsed(safety_ts, safety.toyota_tss3.tx_last_ts) > TOYOTA_TSS3_TX_TIMEOUT_US) {
       safety.toyota_tss3.tx_active = false;
     } else {
       block = true;
@@ -690,7 +597,6 @@ static safety_config toyota_init(uint16_t param) {
   const uint32_t TOYOTA_PARAM_SECOC = 8UL << TOYOTA_PARAM_OFFSET;
   safety_setup.toyota_secoc = GET_FLAG(param, TOYOTA_PARAM_SECOC);
 
-  // TSS3 relies on an EPS-resident SecOC signer, development builds only for now
   const uint32_t TOYOTA_PARAM_TSS3 = 16UL << TOYOTA_PARAM_OFFSET;
   safety_setup.toyota_tss3 = GET_FLAG(param, TOYOTA_PARAM_TSS3);
 #endif

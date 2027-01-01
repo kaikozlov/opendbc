@@ -10,6 +10,11 @@ BS_:
 
 BU_: XXX EPS ESP SCM
 
+BO_ 15 SECOC_SYNCHRONIZATION: 8 XXX
+ SG_ TRIP_CNT : 7|16@0+ (1,0) [0|65535] "" XXX
+ SG_ RESET_CNT : 23|20@0+ (1,0) [0|1048575] "" XXX
+ SG_ AUTHENTICATOR : 35|28@0+ (1,0) [0|268435455] "" XXX
+
 BO_ 37 STEER_ANGLE_SENSOR: 32 XXX
  SG_ STEER_ANGLE : 3|12@0- (1.5,0) [-500|500] "deg" XXX
  SG_ STEER_FRACTION : 39|4@0- (0.1,0) [-0.7|0.7] "deg" XXX
@@ -159,19 +164,6 @@ BO_ 1568 BODY_CONTROL_STATE: 8 XXX
 BO_ 1570 LIGHT_STALK: 8 SCM
  SG_ AUTO_HIGH_BEAM : 37|1@0+ (1,0) [0|1] "" XXX
 
-BO_ 1911 SIGNER_REQUEST: 8 XXX
- SG_ HEADER : 7|8@0+ (1,0) [0|255] "" XXX
- SG_ DATA_1 : 15|24@0+ (1,0) [0|16777215] "" XXX
- SG_ DATA_2 : 39|32@0+ (1,0) [0|4294967295] "" XXX
-
-BO_ 1961 SIGNER_RESPONSE: 8 EPS
- SG_ SERVICE_ID : 7|8@0+ (1,0) [0|255] "" XXX
- SG_ SIGNER_SEQUENCE : 15|8@0+ (1,0) [0|255] "" XXX
- SG_ STATUS : 23|8@0+ (1,0) [0|255] "" XXX
- SG_ SIGNER_SEQUENCE_INVERTED : 31|8@0+ (1,0) [0|255] "" XXX
- SG_ MSG_CNT_LOWER : 39|2@0+ (1,0) [0|3] "" XXX
- SG_ RESET_FLAG : 37|2@0+ (1,0) [0|3] "" XXX
- SG_ AUTHENTICATOR : 35|28@0+ (1,0) [0|268435455] "" XXX
 VAL_ 295 GEAR 0 "P" 1 "R" 2 "N" 3 "D" 4 "B" ;
 VAL_ 1556 TURN_SIGNALS 3 "none" 2 "right" 1 "left";
 VAL_ 48 STEER_ANGLE_STATUS 1 "VALID";
@@ -185,8 +177,6 @@ CM_ SG_ 138 AUTHENTICATOR "Truncated 28-bit SecOC MAC";
 CM_ SG_ 138 PCS_BRAKE_REQUEST "Set only in the FRC's PCS braking requests";
 CM_ SG_ 636 CRUISE_MODE "Selected mode, independent of cruise-main and engagement. Zero observed during startup";
 CM_ SG_ 1454 FCW "PCS warning";
-CM_ BO_ 1911 "Requests to the EPS-resident SecOC signer. HEADER 0x80-0xB0 | sequence nibble: fragment 0-3 of a 28-byte CONTROL_REQUEST, 0x07: arm (DATA_1 0xC9A801) or release (0xC9A800) openpilot's CONTROL_REQUEST";
-CM_ BO_ 1961 "Signer response with the SecOC trailer for the CONTROL_REQUEST with this SIGNER_SEQUENCE";
 CM_ SG_ 1042 LANE_LINE_1 "1 = recognized, 2 = missing, 4 = recognized while active";
 VAL_ 1042 LTA_MODE 20 "active" 18 "available" 16 "off" ;
 VAL_ 1042 LTA_INDICATOR 2 "available" 1 "active" 0 "off" ;

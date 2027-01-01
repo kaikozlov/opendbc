@@ -276,24 +276,13 @@ typedef struct {
 } CurvatureSteeringState;
 
 #define TOYOTA_TSS3_08A_LEN 28U  // without the SecOC trailer
-#define TOYOTA_TSS3_APPROVED_LEN 4U
 #define TOYOTA_TSS3_STOCK_08A_HISTORY 2U
 
 typedef struct {
   uint32_t tx_last_ts;
-  uint32_t last_request_ts;
-  uint32_t approved_ts[TOYOTA_TSS3_APPROVED_LEN];
   uint32_t stock_08a_ts[TOYOTA_TSS3_STOCK_08A_HISTORY];
-  uint32_t stock_08a_last_ts;
-  uint8_t request[TOYOTA_TSS3_08A_LEN];
-  uint8_t request_seq[2];  // low and high sequence nibbles, repeated in fragments 2 and 3
-  uint8_t approved[TOYOTA_TSS3_APPROVED_LEN][TOYOTA_TSS3_08A_LEN];
   uint8_t stock_08a[TOYOTA_TSS3_STOCK_08A_HISTORY][TOYOTA_TSS3_08A_LEN];
-  uint8_t request_next_fragment;
-  uint8_t approved_idx;
   uint8_t stock_08a_idx;
-  uint8_t stock_08a_cnt;
-  bool approved_valid[TOYOTA_TSS3_APPROVED_LEN];
   bool tx_active;
   bool stock_pcs;
 } ToyotaTss3State;

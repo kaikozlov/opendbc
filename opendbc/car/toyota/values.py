@@ -622,6 +622,10 @@ FW_QUERY_CONFIG = FwQueryConfig(
 
 STEER_THRESHOLD = 100
 
+# The TSS3 camera harness is repinned so the vehicle network is on bus 0 and the FRC on bus 2
+TSS3_CHASSIS_BUS = 0
+TSS3_SOURCE_BUS = 2
+
 # Nm, physical steering wheel torque
 TSS3_STEER_DRIVER_TORQUE_THRESHOLD = 0.6
 

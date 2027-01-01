@@ -2,9 +2,8 @@ from opendbc.car import Bus, structs, get_safety_config, uds
 from opendbc.car.toyota.carstate import CarState
 from opendbc.car.toyota.carcontroller import CarController
 from opendbc.car.toyota.radar_interface import RadarInterface
-from opendbc.car.toyota.tss3 import TSS3_SOURCE_BUS
 from opendbc.car.toyota.values import Ecu, CAR, DBC, ToyotaFlags, CarControllerParams, MIN_ACC_SPEED, \
-                                                  EPS_SCALE, ToyotaSafetyFlags
+                                                  EPS_SCALE, TSS3_SOURCE_BUS, ToyotaSafetyFlags
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.interfaces import CarInterfaceBase
 
@@ -38,7 +37,7 @@ class CarInterface(CarInterfaceBase):
       ret.dashcamOnly = is_release
 
     if ret.flags & ToyotaFlags.TSS3:
-      # the FRC's CONTROL_REQUEST is signed by the EPS, see tss3.py
+      ret.secOcRequired = True
       ret.safetyConfigs[0].safetyParam |= ToyotaSafetyFlags.TSS3.value
       ret.dashcamOnly = is_release
       ret.steerAtStandstill = True
