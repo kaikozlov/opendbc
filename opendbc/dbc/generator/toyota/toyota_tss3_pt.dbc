@@ -135,6 +135,12 @@ BO_ 1014 BSM: 8 XXX
  SG_ L_APPROACHING : 8|1@0+ (1,0) [0|1] "" XXX
  SG_ R_APPROACHING : 10|1@0+ (1,0) [0|1] "" XXX
 
+BO_ 1161 RSA1: 8 FCM
+ SG_ TSGN1 : 7|8@0+ (1,0) [0|255] "" XXX
+ SG_ TSGNHLT1 : 9|2@0+ (1,0) [0|3] "" XXX
+ SG_ SPDVAL1 : 23|8@0+ (1,0) [0|255] "" XXX
+ SG_ SYNCID1 : 59|4@0+ (1,0) [0|15] "" XXX
+
 BO_ 1310 READY_STATUS: 8 XXX
  SG_ READY_STATUS : 7|1@0+ (1,0) [0|1] "" XXX
 
@@ -184,9 +190,12 @@ CM_ SG_ 138 LATERAL_REQUEST_PINION_ANGLE "1024/17870 deg per count";
 CM_ SG_ 138 AUTHENTICATOR "Truncated 28-bit SecOC MAC";
 CM_ SG_ 138 PCS_BRAKE_REQUEST "Set only in the FRC's PCS braking requests";
 CM_ SG_ 636 CRUISE_MODE "Selected mode, independent of cruise-main and engagement. Zero observed during startup";
+CM_ SG_ 1161 TSGN1 "Sign on the cluster. SPDVAL1 is a speed limit in its unit for the two below";
+CM_ SG_ 1161 TSGNHLT1 "Set while driving at the limit or faster";
 CM_ SG_ 1454 FCW "PCS warning";
 CM_ BO_ 1911 "Requests to the EPS-resident SecOC signer. HEADER 0x80-0xB0 | sequence nibble: fragment 0-3 of a 28-byte CONTROL_REQUEST, 0x07: arm (DATA_1 0xC9A801) or release (0xC9A800) openpilot's CONTROL_REQUEST";
 CM_ BO_ 1961 "Signer response with the SecOC trailer for the CONTROL_REQUEST with this SIGNER_SEQUENCE";
 CM_ SG_ 1042 LANE_LINE_1 "1 = recognized, 2 = missing, 4 = recognized while active";
+VAL_ 1161 TSGN1 36 "SPEED_LIMIT_MPH" 1 "SPEED_LIMIT_KPH" 0 "NONE";
 VAL_ 1042 LTA_MODE 20 "active" 18 "available" 16 "off" ;
 VAL_ 1042 LTA_INDICATOR 2 "available" 1 "active" 0 "off" ;

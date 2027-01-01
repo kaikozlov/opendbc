@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.structs import CarParams
 from opendbc.car.fw_versions import build_fw_dict
 from opendbc.car.toyota.fingerprints import FW_VERSIONS
@@ -356,6 +357,24 @@ class TestToyotaTSS3SignerTransport(unittest.TestCase):
     self.assertTrue(self.signer.angle_reference_reset(self.t))
     self.assertFalse(self.signer.angle_reference_reset(self.t))
     self.assertTrue(self.signer.angle_reference_reset(self.t + 200 * MS))
+
+
+class TestToyotaTSS3CarState(unittest.TestCase):
+  def test_speed_limit(self):
+    CP = CarInterface.get_non_essential_params(CAR.TOYOTA_CAMRY_TSS3)
+    CI = CarInterface(CP)
+    t = 1_000 * MS
+    self.assertEqual(CI.update([(t, [])]).speedLimit, 0)
+    for frame, limit in (("2401460000200001", 70 * CV.MPH_TO_MS),
+                         ("2400370000200002", 55 * CV.MPH_TO_MS),
+                         ("0100500000200003", 80 * CV.KPH_TO_MS),
+                         ("0000000000200004", 0),  # no sign
+                         ("2400ff0000200005", 0),  # no number
+                         ("4100460000200006", 0)):  # another sign
+      with self.subTest(frame=frame):
+        t += 1_000 * MS
+        CS = CI.update([(t, [(0x489, bytes.fromhex(frame), TSS3_SOURCE_BUS)])])
+        self.assertAlmostEqual(CS.speedLimit, limit, places=4)
 
 
 class TestToyotaTSS3RadarInterface(unittest.TestCase):

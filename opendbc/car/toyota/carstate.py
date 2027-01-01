@@ -22,6 +22,10 @@ TEMP_STEER_FAULTS = (0, 9, 11, 21, 25)
 # - prolonged high driver torque: 17 (permanent)
 PERM_STEER_FAULTS = (3, 17)
 
+# RSA1 TSGN1 signs that are a speed limit, and the unit of SPDVAL1
+SPEED_LIMIT_SIGNS = {1: CV.KPH_TO_MS, 36: CV.MPH_TO_MS}
+SPEED_LIMIT_NONE = 255  # SPDVAL1 of a sign without a number
+
 
 class CarState(CarStateBase):
   def __init__(self, CP):
@@ -166,6 +170,11 @@ class CarState(CarStateBase):
     self.tss3_stock_pcs = bool(request["PCS_BRAKE_REQUEST"])
     ret.stockAeb = self.tss3_stock_pcs and request["LONGITUDINAL_REQUEST_ACCEL_LOWER"] < 0
     ret.stockFcw = bool(cp_cam.vl["PCS_HUD"]["FCW"])
+
+    # posted limit on the cluster
+    sign = cp_cam.vl["RSA1"]
+    if sign["SPDVAL1"] != SPEED_LIMIT_NONE:
+      ret.speedLimit = sign["SPDVAL1"] * SPEED_LIMIT_SIGNS.get(int(sign["TSGN1"]), 0.)
 
     return ret
 
@@ -319,7 +328,10 @@ class CarState(CarStateBase):
     ]
     if CP.flags & ToyotaFlags.TSS3:
       pt_messages.append(("SIGNER_RESPONSE", float('nan')))
-      cam_messages = [("LKAS_HUD", 1)]
+      cam_messages = [
+        ("LKAS_HUD", 1),
+        ("RSA1", float('nan')),  # not on every car
+      ]
       rejected_messages = [
         ("CONTROL_REQUEST", float('nan')),
         ("SIGNER_REQUEST", float('nan')),

@@ -170,6 +170,9 @@ struct CarState {
   vCruise @53 :Float32;        # actual set speed
   vCruiseCluster @54 :Float32; # set speed to display in the UI
 
+  speedLimit @63 :Float32;     # m/s, posted limit. 0 when there is none
+  vCruiseSpeedLimit @64 :Float32; # kph, set speed for the limit, offered to the driver. 0 when there is none
+
   yawRate @22 :Float32;     # best estimate of yaw rate
   standstill @18 :Bool;
   wheelSpeeds @2 :WheelSpeeds;
