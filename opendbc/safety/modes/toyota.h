@@ -81,7 +81,7 @@
 // Requests are checked when they are sent to the signer, and only approved requests can be published once signed.
 // The VMC in the brake ECU needs a continuous CONTROL_REQUEST: it sets CONTROL_RESULT.REQUEST_LOSS ~90 ms after the
 // last valid one and latches a cruise fault until restart if that persists for ~1 s.
-// PCS braking is requested in the FRC's CONTROL_REQUEST, so openpilot's is released for the FRC's to reach the VMC
+// PCS braking and steering are requested in the FRC's CONTROL_REQUEST, so openpilot's is released for the FRC's to reach the VMC
 // untouched. Forwarding is decided before the RX hook sees a frame, so the first PCS request is still blocked (~25 ms
 // at 40 Hz), like Honda Nidec's stock AEB forwarding. Forwarding it too needs panda to pass the frame to the fwd hook
 // or run the RX hook first.
@@ -135,7 +135,8 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
   if (safety_setup.toyota_tss3) {
     // CONTROL_REQUEST from the FRC
     if (msg_matches(msg, 0x8AU, 2U, 32U)) {
-      safety.toyota_tss3.stock_pcs = GET_BIT(msg, 38U);  // CONTROL_REQUEST.PCS_BRAKE_REQUEST
+      // CONTROL_REQUEST.PCS_BRAKE_REQUEST or LATERAL_REQUEST_ID is PCS
+      safety.toyota_tss3.stock_pcs = GET_BIT(msg, 38U) || ((msg->data[21] & 0x3FU) == 1U);
       if (safety.toyota_tss3.stock_pcs) {
         safety.toyota_tss3.tx_active = false;
       } else {
@@ -297,8 +298,14 @@ static bool toyota_tss3_08a_match(const uint8_t request[]) {
 }
 
 static bool toyota_tss3_request_valid(const uint8_t request[], const LongitudinalLimits long_limits, uint32_t now) {
-  static const AngleSteeringLimits TOYOTA_TSS3_ANGLE_STEERING_LIMITS = {
+  static const AngleSteeringLimits TOYOTA_TSS3_PDA_ANGLE_STEERING_LIMITS = {
     .max_angle = 1745,
+    .angle_deg_to_can = 17.451171875F,  // 17870 / 1024
+    .frequency = 100U,
+  };
+
+  static const AngleSteeringLimits TOYOTA_TSS3_PCS_ANGLE_STEERING_LIMITS = {
+    .max_angle = 3142,
     .angle_deg_to_can = 17.451171875F,  // 17870 / 1024
     .frequency = 100U,
   };
@@ -309,6 +316,8 @@ static bool toyota_tss3_request_valid(const uint8_t request[], const Longitudina
     .wheelbase = 2.82448F,
   };
 
+  const float TOYOTA_TSS3_PCS_MAX_SPEED = 22.0F;  // m/s (~79 km/h)
+
   bool valid = safety_setup.toyota_stock_longitudinal ? toyota_tss3_stock_08a_match(request, now) : toyota_tss3_08a_match(request);
 
   // CONTROL_REQUEST's Toyota checksum covers its first 8 bytes.
@@ -316,15 +325,20 @@ static bool toyota_tss3_request_valid(const uint8_t request[], const Longitudina
 
   // LATERAL_REQUEST_ID and LATERAL_ASSIST_GAIN
   const uint8_t lat_id = request[21] & 0x3FU;
-  const bool lat_active = (lat_id == 11U) && (request[24] == 100U);
+  const bool lat_pda = (lat_id == 19U) && (request[24] == 100U);
+  const bool lat_pcs = (lat_id == 1U) && (request[24] == 100U) &&
+                       (vehicle_speed_ms(safety.vehicle_speed.min) <= TOYOTA_TSS3_PCS_MAX_SPEED);
+  const bool lat_active = lat_pda || lat_pcs;
   const bool lat_inactive = (lat_id == 0U) && (request[24] == 50U);
   valid = valid && (lat_active || lat_inactive) && (request[25] == 0U);
 
   if (valid) {
+    // Inactive (ID 0) and PCS (ID 1) use the 180 deg EPS range; PDA (ID 19) caps at 100 deg.
+    const AngleSteeringLimits *limits = lat_pda ? &TOYOTA_TSS3_PDA_ANGLE_STEERING_LIMITS : &TOYOTA_TSS3_PCS_ANGLE_STEERING_LIMITS;
+
     // requests are only sent while openpilot is engaged, start from the measured angle after a gap
     if (safety_get_ts_elapsed(now, safety.toyota_tss3.last_request_ts) > TOYOTA_TSS3_08A_TIMEOUT_US) {
-      safety.desired_angle_last = safety_clamp_int(safety.angle_meas.values[0], -TOYOTA_TSS3_ANGLE_STEERING_LIMITS.max_angle,
-                                        TOYOTA_TSS3_ANGLE_STEERING_LIMITS.max_angle);
+      safety.desired_angle_last = safety_clamp_int(safety.angle_meas.values[0], -limits->max_angle, limits->max_angle);
     }
     if (safety.controls_allowed) {
       safety.toyota_tss3.last_request_ts = now;
@@ -332,11 +346,10 @@ static bool toyota_tss3_request_valid(const uint8_t request[], const Longitudina
 
     // LATERAL_REQUEST_PINION_ANGLE
     int angle = to_signed((request[18] << 8U) | request[19], 16);
-    bool violation = steer_angle_cmd_checks_vm(angle, lat_active, TOYOTA_TSS3_ANGLE_STEERING_LIMITS, TOYOTA_TSS3_STEERING_PARAMS);
-    if (safety_max_limit_check(angle, TOYOTA_TSS3_ANGLE_STEERING_LIMITS.max_angle, -TOYOTA_TSS3_ANGLE_STEERING_LIMITS.max_angle)) {
+    bool violation = steer_angle_cmd_checks_vm(angle, lat_active, *limits, TOYOTA_TSS3_STEERING_PARAMS);
+    if (safety_max_limit_check(angle, limits->max_angle, -limits->max_angle)) {
       violation = true;
-      safety.desired_angle_last = safety_clamp_int(safety.angle_meas.values[0], -TOYOTA_TSS3_ANGLE_STEERING_LIMITS.max_angle,
-                                        TOYOTA_TSS3_ANGLE_STEERING_LIMITS.max_angle);
+      safety.desired_angle_last = safety_clamp_int(safety.angle_meas.values[0], -limits->max_angle, limits->max_angle);
     }
 
     if (!safety_setup.toyota_stock_longitudinal) {

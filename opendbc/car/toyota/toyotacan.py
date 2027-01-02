@@ -78,12 +78,13 @@ def create_tss3_brake_cancel_command(packer, stock_brake, bus):
   return packer.make_can_msg("BRAKE_MODULE", bus, values)
 
 
-def create_tss3_control_request_values(stock_request, lat_active: bool, angle_raw: int, long_active: bool, accel: float,
+def create_tss3_control_request_values(stock_request, lat_request_id: int, angle_raw: int, long_active: bool, accel: float,
                                        set_speed_kph: float, request_sequence: int):
   """CONTROL_REQUEST signals, with stock longitudinal only the lateral request and sequence of the FRC's are replaced."""
+  lat_active = lat_request_id != 0
   lateral = {
     "LATERAL_REQUEST_PINION_ANGLE": angle_raw * 0.001000121519,
-    "LATERAL_REQUEST_ID": 11 if lat_active else 0,  # LTA/LCA
+    "LATERAL_REQUEST_ID": lat_request_id,
     "LATERAL_ASSIST_GAIN": 1.0 if lat_active else 0.5,
     "LATERAL_DAMPING_GAIN": 0,
     "REQUEST_SEQUENCE": request_sequence,

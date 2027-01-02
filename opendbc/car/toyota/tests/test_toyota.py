@@ -8,6 +8,7 @@ from opendbc.car.structs import CarParams
 from opendbc.car.fw_versions import build_fw_dict
 from opendbc.car.toyota.fingerprints import FW_VERSIONS
 from opendbc.car.toyota.interface import CarInterface
+from opendbc.car.toyota.carstate import CarState
 from opendbc.car.toyota.radar_interface import TSS3_DIST_INVALID, TSS3_GEOMETRY_MSGS, TSS3_SLOTS, RadarInterface
 from opendbc.car.toyota.tss3 import SIGNER_MAX_PENDING, SIGNER_TIMEOUT_NS, TSS3_AUX_BUS, TSS3_CHASSIS_BUS, TSS3_SOURCE_BUS, \
                                     SignerTransport
@@ -223,10 +224,10 @@ class TestToyotaTSS3SignerTransport(unittest.TestCase):
     self.signer = SignerTransport(self.packer, stock_longitudinal=False)
     self.t = 1_000 * MS
 
-  def step(self, CS=None, enabled=True, angle=1.0, accel=0.5):
+  def step(self, CS=None, enabled=True, angle=1.0, accel=0.5, lat_request_id=CarControllerParams.TSS3_LATERAL_REQUEST_PDA):
     CS = CS or signer_state()
     sends = self.signer.receive(CS, enabled, self.t)
-    sends += self.signer.send(CS, enabled, True, angle, True, accel, 70.0, self.t)
+    sends += self.signer.send(CS, enabled, lat_request_id, angle, True, accel, 70.0, self.t)
     self.t += 10 * MS
     return sends
 
@@ -276,7 +277,7 @@ class TestToyotaTSS3SignerTransport(unittest.TestCase):
     parser = CANParser(TSS3_PT_DBC, [("CONTROL_REQUEST", float("nan"))], TSS3_CHASSIS_BUS)
     parser.update([(0, [(0x08A, frame, TSS3_CHASSIS_BUS)])])
     self.assertEqual({s: parser.vl["CONTROL_REQUEST"][s] for s in SIGNER_TRAILER}, SIGNER_TRAILER)
-    self.assertEqual(parser.vl["CONTROL_REQUEST"]["LATERAL_REQUEST_ID"], 11)
+    self.assertEqual(parser.vl["CONTROL_REQUEST"]["LATERAL_REQUEST_ID"], CarControllerParams.TSS3_LATERAL_REQUEST_PDA)
     self.assertAlmostEqual(parser.vl["CONTROL_REQUEST"]["LONGITUDINAL_REQUEST_ACCEL_UPPER"], 0.5)
 
   def test_stock_longitudinal_only_replaces_lateral_fields_and_sequence(self):
@@ -391,7 +392,118 @@ class TestToyotaTSS3CarState(unittest.TestCase):
         CI.CS.out.canValid = True
         _, sends = CI.apply(structs.CarControl().as_reader(), t + 10 * MS)
         angle = int.from_bytes(signer_requests(sends)[2][0][5:7], "big", signed=True)
-        self.assertEqual(angle, min(eps_raw, 1745))
+        self.assertEqual(angle, min(eps_raw, 3142))
+
+
+class TestToyotaTSS3LateralControl(unittest.TestCase):
+  def setUp(self):
+    self.CI = CarInterface(CarInterface.get_non_essential_params(CAR.TOYOTA_CAMRY_TSS3))
+    assert isinstance(self.CI.CS, CarState)
+    self.CS = self.CI.CS
+    self.t = 1_000 * MS
+    self.seq = 0
+
+  def _step(self, *, v_kph: float = 50.0, meas_angle: float = 0.0, des_angle: float = 0.0,
+            driver_torque: float = 0.0, lat_active: bool = True, enabled: bool = True):
+    self.CS.out.canValid = True
+    self.CS.out.vEgoRaw = v_kph * CV.KPH_TO_MS
+    self.CS.tss3_eps_angle = meas_angle
+    self.CS.out.steeringAngleDeg = meas_angle + 0.5  # the offset isn't learned yet
+    self.CS.out.steeringAngleOffsetDeg = 0.0
+    self.CS.out.steeringTorque = driver_torque
+    self.CS.tss3_signer_responses = [signer_response(self.seq)] if self.seq else []
+
+    CC = structs.CarControl.new_message()
+    CC.enabled = enabled
+    CC.latActive = lat_active
+    CC.actuators.steeringAngleDeg = des_angle
+
+    actuators, sends = self.CI.apply(CC.as_reader(), self.t)
+    self.t += 10 * MS
+    frags = signer_requests(sends)
+    if frags:
+      self.seq = ((frags[1][0][0] & 0xF) << 4) | (frags[0][0][0] & 0xF)
+      app = b"".join(dat[1:] for dat, _ in frags)
+      lat_id = app[21] & 0x3F
+      angle_raw = int.from_bytes(app[18:20], "big", signed=True)
+    else:
+      lat_id = None
+      angle_raw = None
+    return lat_id, angle_raw, actuators.steeringAngleDeg
+
+  def test_pda_default_and_pcs_angle_hysteresis(self):
+    # Normal driving defaults to PDA (ID 19)
+    lat_id, _, _ = self._step(v_kph=50.0, meas_angle=10.0, des_angle=12.0)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PDA)
+
+    # Crossing 95 deg enters PCS (ID 1) and allows angles past 100 deg up to 180 deg
+    lat_id, _, angle = self._step(v_kph=15.0, meas_angle=96.0, des_angle=130.0)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PCS)
+    for _ in range(20):
+      lat_id, _, angle = self._step(v_kph=15.0, meas_angle=angle, des_angle=130.0)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PCS)
+    self.assertGreater(angle, 100.0)
+
+    # Unwinding below 85 deg above 10 km/h holds PCS for 30 frames before returning to PDA
+    for _ in range(29):
+      lat_id, _, angle = self._step(v_kph=15.0, meas_angle=70.0, des_angle=70.0)
+      if angle < 85.0:
+        self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PCS)
+    for _ in range(35):
+      lat_id, _, angle = self._step(v_kph=15.0, meas_angle=70.0, des_angle=70.0)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PDA)
+
+  def test_pcs_low_speed_and_high_speed_ceiling(self):
+    # Low-speed straight holds PDA; low-speed turn enters PCS immediately
+    lat_id, _, _ = self._step(v_kph=0.0, meas_angle=0.0, des_angle=0.0)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PDA)
+    lat_id, _, _ = self._step(v_kph=5.0, meas_angle=0.0, des_angle=10.0)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PCS)
+
+    # Above 75 km/h PCS is never used
+    self.setUp()
+    lat_id, _, _ = self._step(v_kph=80.0, meas_angle=0.0, des_angle=50.0)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PDA)
+
+  def test_pda_rate_cap_and_sustained_rate_pcs_switch(self):
+    # Single-frame step stays in PDA and caps slew at 90 deg/s (0.9 deg/frame)
+    lat_id, _, a0 = self._step(v_kph=20.0, meas_angle=0.0, des_angle=0.0)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PDA)
+    lat_id, _, a1 = self._step(v_kph=20.0, meas_angle=0.0, des_angle=30.0)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PDA)
+    self.assertAlmostEqual(a1 - a0, 0.9, places=4)
+
+    # Sustained demand above 90 deg/s switches to PCS on the 5th frame
+    for _ in range(3):
+      lat_id, _, _ = self._step(v_kph=20.0, meas_angle=0.0, des_angle=30.0)
+      self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PDA)
+    lat_id, _, a5 = self._step(v_kph=20.0, meas_angle=0.0, des_angle=30.0)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PCS)
+    self.assertGreater(a5 - a1, 3.6)
+
+  def test_driver_torque_release_pda_and_pcs(self):
+    # PDA sustained release at 3.8 Nm after 20 frames (200 ms), re-engages after >=15 frames below 1.5 Nm
+    for _ in range(19):
+      lat_id, _, _ = self._step(v_kph=50.0, driver_torque=3.9)
+      self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PDA)
+    lat_id, _, _ = self._step(v_kph=50.0, driver_torque=3.9)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_INACTIVE)
+
+    for _ in range(14):
+      lat_id, _, _ = self._step(v_kph=50.0, driver_torque=0.0)
+      self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_INACTIVE)
+    lat_id, _, _ = self._step(v_kph=50.0, driver_torque=0.0)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PDA)
+
+    # PCS immediate release at >= 3.0 Nm mid-130 deg turn keeps inactive angle at 130 deg and resumes PCS cleanly
+    lat_id, _, _ = self._step(v_kph=10.0, meas_angle=130.0, des_angle=130.0, driver_torque=0.0)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PCS)
+    lat_id, angle_raw, _ = self._step(v_kph=10.0, meas_angle=130.0, des_angle=130.0, driver_torque=3.1)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_INACTIVE)
+    self.assertEqual(angle_raw, round(130.0 / CarControllerParams.TSS3_TARGET_ANGLE_SCALE_DEG))
+    for _ in range(15):
+      lat_id, _, _ = self._step(v_kph=10.0, meas_angle=130.0, des_angle=130.0, driver_torque=0.0)
+    self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PCS)
 
 
 class TestToyotaTSS3RadarInterface(unittest.TestCase):

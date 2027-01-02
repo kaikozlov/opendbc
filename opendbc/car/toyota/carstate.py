@@ -6,7 +6,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.common.filter_simple import FirstOrderFilter
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.toyota.tss3 import TSS3_CHASSIS_BUS, TSS3_SOURCE_BUS
-from opendbc.car.toyota.values import ToyotaFlags, CAR, DBC, STEER_THRESHOLD, EPS_SCALE, TSS3_STEER_DRIVER_TORQUE_THRESHOLD
+from opendbc.car.toyota.values import ToyotaFlags, CAR, DBC, STEER_THRESHOLD, EPS_SCALE, TSS3_STEER_DRIVER_TORQUE_THRESHOLD, CarControllerParams
 
 ButtonType = structs.CarState.ButtonEvent.Type
 SteerControlType = structs.CarParams.SteerControlType
@@ -168,9 +168,9 @@ class CarState(CarStateBase):
     if ret.cruiseState.speed != 0 and cluster_set_speed > 0:
       ret.cruiseState.speedCluster = cluster_set_speed * (CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS)
 
-    # PCS braking is requested in the FRC's CONTROL_REQUEST, panda forwards it to the VMC untouched. its warning is on PCS_HUD
-    self.tss3_stock_pcs = bool(request["PCS_BRAKE_REQUEST"])
-    ret.stockAeb = self.tss3_stock_pcs and request["LONGITUDINAL_REQUEST_ACCEL_LOWER"] < 0
+    # PCS braking and steering are requested in the FRC's CONTROL_REQUEST, panda forwards it to the VMC untouched. its warning is on PCS_HUD
+    self.tss3_stock_pcs = bool(request["PCS_BRAKE_REQUEST"]) or request["LATERAL_REQUEST_ID"] == CarControllerParams.TSS3_LATERAL_REQUEST_PCS
+    ret.stockAeb = bool(request["PCS_BRAKE_REQUEST"]) and request["LONGITUDINAL_REQUEST_ACCEL_LOWER"] < 0
     ret.stockFcw = bool(cp_cam.vl["PCS_HUD"]["FCW"])
 
     # posted limit on the cluster
