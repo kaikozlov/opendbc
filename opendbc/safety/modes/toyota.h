@@ -81,7 +81,7 @@
 // Requests are checked when they are sent to the signer, and only approved requests can be published once signed.
 // The VMC in the brake ECU needs a continuous CONTROL_REQUEST: it sets CONTROL_RESULT.REQUEST_LOSS ~90 ms after the
 // last valid one and latches a cruise fault until restart if that persists for ~1 s.
-// PCS braking is requested in the FRC's CONTROL_REQUEST, so openpilot's is released for the FRC's to reach the VMC
+// PCS braking and steering are requested in the FRC's CONTROL_REQUEST, so openpilot's is released for the FRC's to reach the VMC
 // untouched. Forwarding is decided before the RX hook sees a frame, so the first PCS request is still blocked (~25 ms
 // at 40 Hz), like Honda Nidec's stock AEB forwarding. Forwarding it too needs panda to pass the frame to the fwd hook
 // or run the RX hook first.
@@ -135,7 +135,8 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
   if (safety_setup.toyota_tss3) {
     // CONTROL_REQUEST from the FRC
     if (msg_matches(msg, 0x8AU, 2U, 32U)) {
-      safety.toyota_tss3.stock_pcs = GET_BIT(msg, 38U);  // CONTROL_REQUEST.PCS_BRAKE_REQUEST
+      // CONTROL_REQUEST.PCS_BRAKE_REQUEST or LATERAL_REQUEST_ID is PCS
+      safety.toyota_tss3.stock_pcs = GET_BIT(msg, 38U) || ((msg->data[21] & 0x3FU) == 1U);
       if (safety.toyota_tss3.stock_pcs) {
         safety.toyota_tss3.tx_active = false;
       } else {

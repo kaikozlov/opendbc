@@ -579,6 +579,8 @@ class TestToyotaTss3SafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyT
     ):
       requests.append(tuple(TSS3_PACKER.make_can_msg("CONTROL_REQUEST", 2, values | overrides | {"PCS_BRAKE_REQUEST": pcs})[1]
                             for pcs in (False, True)))
+    # PCS steering without braking
+    requests.append((TSS3_FRC_08A, TSS3_PACKER.make_can_msg("CONTROL_REQUEST", 2, values | {"LATERAL_REQUEST_ID": 1})[1]))
     for normal, pcs in requests:
       with self.subTest(pcs=pcs.hex()):
         self._rx_frc_08a(normal)
@@ -587,7 +589,7 @@ class TestToyotaTss3SafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyT
         self.assertTrue(self._request(request))
         self.assertEqual(self.safety.safety_fwd_hook(2, 0x08A), -1)
 
-        # openpilot's CONTROL_REQUEST is released until the FRC stops requesting PCS braking
+        # openpilot's CONTROL_REQUEST is released until the FRC stops requesting PCS
         self._rx_frc_08a(pcs)
         self.assertEqual(self.safety.safety_fwd_hook(2, 0x08A), 0)
         self.assertFalse(self._publish(request))
@@ -599,7 +601,8 @@ class TestToyotaTss3SafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyT
         self.assertTrue(self.safety.safety_tx_hook(self._admin_msg(True)))
         self.assertEqual(self.safety.safety_fwd_hook(2, 0x08A), -1)
         if stock_longitudinal:
-          self.assertFalse(self._request(build_host_application(stock=pcs)))
+          # the lateral request isn't copied from the FRC, so steering alone leaves nothing to reject
+          self.assertEqual(self._request(build_host_application(stock=pcs)), build_host_application(stock=pcs) == request)
 
         # init forgets the PCS request, stock longitudinal also needs a new FRC request to arm
         self._rx_frc_08a(pcs)
