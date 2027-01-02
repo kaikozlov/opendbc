@@ -495,10 +495,13 @@ class TestToyotaTSS3LateralControl(unittest.TestCase):
     lat_id, _, _ = self._step(v_kph=50.0, driver_torque=0.0)
     self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PDA)
 
-    # PCS immediate release at >= 3.0 Nm mid-130 deg turn keeps inactive angle at 130 deg and resumes PCS cleanly
+    # PCS uses the same limits: immediate release at >= 4.5 Nm mid-130 deg turn keeps inactive angle at 130 deg and resumes PCS cleanly
     lat_id, _, _ = self._step(v_kph=10.0, meas_angle=130.0, des_angle=130.0, driver_torque=0.0)
     self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PCS)
-    lat_id, angle_raw, _ = self._step(v_kph=10.0, meas_angle=130.0, des_angle=130.0, driver_torque=3.1)
+    for _ in range(30):
+      lat_id, _, _ = self._step(v_kph=10.0, meas_angle=130.0, des_angle=130.0, driver_torque=3.0)
+      self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_PCS)
+    lat_id, angle_raw, _ = self._step(v_kph=10.0, meas_angle=130.0, des_angle=130.0, driver_torque=4.5)
     self.assertEqual(lat_id, CarControllerParams.TSS3_LATERAL_REQUEST_INACTIVE)
     self.assertEqual(angle_raw, round(130.0 / CarControllerParams.TSS3_TARGET_ANGLE_SCALE_DEG))
     for _ in range(15):

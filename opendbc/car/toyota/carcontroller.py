@@ -50,14 +50,11 @@ TSS3_PCS_EXIT_RATE_DEG_S = 80.0
 TSS3_PCS_ENTER_RATE_FRAMES = 5   # 50 ms sustained demand above PDA rate cap
 TSS3_PCS_EXIT_HOLD_FRAMES = 30   # 300 ms inside PDA bounds before exiting PCS
 
-# Release TSS3 lateral request before EPS CAFD latches for the ignition cycle
-# (5.0 Nm on PDA, 6.0 Nm on PCS for 480 ms)
-TSS3_PDA_RELEASE_IMMEDIATE_NM = 4.5
-TSS3_PDA_RELEASE_SUSTAINED_NM = 3.8
-TSS3_PDA_RELEASE_SUSTAINED_FRAMES = 20  # 200 ms at 100 Hz
-TSS3_PCS_RELEASE_IMMEDIATE_NM = 3.0
-TSS3_PCS_RELEASE_SUSTAINED_NM = 2.0
-TSS3_PCS_RELEASE_SUSTAINED_FRAMES = 10  # 100 ms at 100 Hz
+# Release the TSS3 lateral request before the EPS latches it off for the ignition cycle
+# (5 Nm on PDA, 6 Nm on PCS for 480 ms)
+TSS3_TORQUE_RELEASE_IMMEDIATE_NM = 4.5
+TSS3_TORQUE_RELEASE_SUSTAINED_NM = 3.8
+TSS3_TORQUE_RELEASE_SUSTAINED_FRAMES = 20  # 200 ms at 100 Hz
 TSS3_TORQUE_RELEASE_RESET_NM = 1.5
 TSS3_TORQUE_RELEASE_MIN_FRAMES = 15     # 150 ms of ID 0 to clear EPS counter past signer pipeline
 
@@ -144,22 +141,13 @@ class CarController(CarControllerBase):
         self.tss3_high_torque_frames = 0
       return self.tss3_torque_release
 
-    if self.tss3_pcs_active:
-      immediate_nm = TSS3_PCS_RELEASE_IMMEDIATE_NM
-      sustained_nm = TSS3_PCS_RELEASE_SUSTAINED_NM
-      sustained_frames = TSS3_PCS_RELEASE_SUSTAINED_FRAMES
-    else:
-      immediate_nm = TSS3_PDA_RELEASE_IMMEDIATE_NM
-      sustained_nm = TSS3_PDA_RELEASE_SUSTAINED_NM
-      sustained_frames = TSS3_PDA_RELEASE_SUSTAINED_FRAMES
-
-    if torque >= immediate_nm:
+    if torque >= TSS3_TORQUE_RELEASE_IMMEDIATE_NM:
       self.tss3_torque_release = True
       self.tss3_torque_release_frames = 0
       self.tss3_high_torque_frames = 0
-    elif torque >= sustained_nm:
+    elif torque >= TSS3_TORQUE_RELEASE_SUSTAINED_NM:
       self.tss3_high_torque_frames += 1
-      if self.tss3_high_torque_frames >= sustained_frames:
+      if self.tss3_high_torque_frames >= TSS3_TORQUE_RELEASE_SUSTAINED_FRAMES:
         self.tss3_torque_release = True
         self.tss3_torque_release_frames = 0
         self.tss3_high_torque_frames = 0
