@@ -399,13 +399,15 @@ def build_signer_requests(seq: int, request: bytes):
 
 
 def build_host_application(lat_active: bool = False, angle_raw: int = 0, accel: float = 0.0, request_sequence: int = 0,
-                           stock: bytes | None = None) -> bytes:
+                           stock: bytes | None = None, lat_request_id: int | None = None) -> bytes:
   stock_values = None
   if stock is not None:
     parser = CANParser(TSS3_DBC, [("CONTROL_REQUEST", float("nan"))], 2)
     parser.update([(0, [(0x08A, stock[:28] + TSS3_TRAILER, 2)])])
     stock_values = dict(parser.vl["CONTROL_REQUEST"])
-  values = toyotacan.create_tss3_control_request_values(stock_values, lat_active, angle_raw, True, accel, 0.0, request_sequence)
+  if lat_request_id is None:
+    lat_request_id = CarControllerParams.TSS3_LATERAL_REQUEST_PDA if lat_active else CarControllerParams.TSS3_LATERAL_REQUEST_INACTIVE
+  values = toyotacan.create_tss3_control_request_values(stock_values, lat_request_id, angle_raw, True, accel, 0.0, request_sequence)
   return TSS3_PACKER.make_can_msg("CONTROL_REQUEST", 0, values)[1][:28]
 
 
@@ -452,7 +454,7 @@ class TestToyotaTss3SafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyT
     "EPS_STATUS": {"STEER_ANGLE_STATUS": (1,)},
   }
 
-  STEER_ANGLE_MAX = 1745 * 1024 / 17870
+  STEER_ANGLE_MAX = 3142 * 1024 / 17870
   DEG_TO_CAN = 17870 / 1024
   LATERAL_FREQUENCY = 100
 
@@ -515,12 +517,15 @@ class TestToyotaTss3SafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyT
       super()._tx(self._admin_msg(True))
     return ok
 
-  def _application(self, *, angle_raw: int = 0, lat_active: bool = False, accel: float = 0.0, request_sequence: int = 0) -> bytes:
-    return build_host_application(lat_active=lat_active, angle_raw=angle_raw, accel=accel,
-                                  request_sequence=request_sequence, stock=TSS3_STOCK_08A if self.STOCK_LONGITUDINAL else None)
+  def _application(self, *, angle_raw: int = 0, lat_active: bool = False, accel: float = 0.0, request_sequence: int = 0,
+                   lat_request_id: int | None = None) -> bytes:
+    return build_host_application(lat_active=lat_active, angle_raw=angle_raw, accel=accel, request_sequence=request_sequence,
+                                  stock=TSS3_STOCK_08A if self.STOCK_LONGITUDINAL else None, lat_request_id=lat_request_id)
 
-  def _application_msg(self, *, angle: float = 0.0, lat_active: bool = False, accel: float = 0.0):
-    return self._control_request_msg(self._application(angle_raw=round(angle * self.DEG_TO_CAN), lat_active=lat_active, accel=accel))
+  def _application_msg(self, *, angle: float = 0.0, lat_active: bool = False, accel: float = 0.0,
+                       lat_request_id: int | None = None):
+    return self._control_request_msg(self._application(angle_raw=round(angle * self.DEG_TO_CAN), lat_active=lat_active,
+                                                       accel=accel, lat_request_id=lat_request_id))
 
   def _angle_cmd_msg(self, angle: float, enabled: bool, increment_timer: bool = True):
     if increment_timer:
@@ -528,10 +533,10 @@ class TestToyotaTss3SafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyT
       self.angle_cmd_count += 1
     return self._application_msg(angle=angle, lat_active=enabled)
 
-  def _angle_raw_cmd_msg(self, angle_raw: int):
+  def _angle_raw_cmd_msg(self, angle_raw: int, lat_request_id: int = CarControllerParams.TSS3_LATERAL_REQUEST_PDA):
     self.safety.set_timer(self.angle_cmd_count * int(1e6 / self.LATERAL_FREQUENCY))
     self.angle_cmd_count += 1
-    return self._control_request_msg(self._application(angle_raw=angle_raw, lat_active=True))
+    return self._control_request_msg(self._application(angle_raw=angle_raw, lat_request_id=lat_request_id))
 
   def _angle_meas_msg(self, angle: float, status: int = 1):
     values = {"STEER_ANGLE": angle, "STEER_ANGLE_STATUS": status}
@@ -620,17 +625,35 @@ class TestToyotaTss3SafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyT
     pass
 
   def test_lateral_accel_limit(self):
-    for speed in (1., 5., 10., 15., 25., 40.):
-      self._reset_speed_measurement(speed + 1.)
-      max_angle_raw = min(int(get_max_angle_vm(speed, self.VM, self.params) * self.DEG_TO_CAN) + 1, 1745)
-      for sign in (-1, 1):
-        self.safety.set_controls_allowed(True)
-        self.safety.set_desired_angle_last(sign * max_angle_raw)
-        self.assertTrue(self._tx(self._angle_raw_cmd_msg(sign * max_angle_raw)))
+    profiles = (
+      (CarControllerParams.TSS3_LATERAL_REQUEST_PDA, 1745, (1., 5., 10., 15., 25., 40.)),
+      (CarControllerParams.TSS3_LATERAL_REQUEST_PCS, 3142, (1., 5., 10., 15., 20.)),
+    )
+    for lat_id, max_raw, speeds in profiles:
+      for speed in speeds:
+        self._reset_speed_measurement(speed + 1.)
+        max_angle_raw = min(int(get_max_angle_vm(speed, self.VM, self.params) * self.DEG_TO_CAN) + 1, max_raw)
+        for sign in (-1, 1):
+          self.safety.set_controls_allowed(True)
+          self.safety.set_desired_angle_last(sign * max_angle_raw)
+          self.assertTrue(self._tx(self._angle_raw_cmd_msg(sign * max_angle_raw, lat_id)), (lat_id, speed, sign))
 
-        self.safety.set_controls_allowed(True)
-        self.safety.set_desired_angle_last(sign * (max_angle_raw + 1))
-        self.assertFalse(self._tx(self._angle_raw_cmd_msg(sign * (max_angle_raw + 1))))
+          self.safety.set_controls_allowed(True)
+          self.safety.set_desired_angle_last(sign * (max_angle_raw + 1))
+          self.assertFalse(self._tx(self._angle_raw_cmd_msg(sign * (max_angle_raw + 1), lat_id)), (lat_id, speed, sign))
+
+  def test_lateral_profile_ids_and_pcs_speed_cap(self):
+    self.safety.set_controls_allowed(True)
+    self._reset_speed_measurement(10.)
+    # Legacy LTA (ID 11) is rejected; PDA (19) and PCS (1) are allowed below 22 m/s
+    self.assertFalse(self._tx(self._angle_raw_cmd_msg(0, 11)))
+    self.assertTrue(self._tx(self._angle_raw_cmd_msg(0, CarControllerParams.TSS3_LATERAL_REQUEST_PDA)))
+    self.assertTrue(self._tx(self._angle_raw_cmd_msg(0, CarControllerParams.TSS3_LATERAL_REQUEST_PCS)))
+
+    # PCS (ID 1) is rejected above 22 m/s while PDA (ID 19) remains allowed
+    self._reset_speed_measurement(22.5)
+    self.assertFalse(self._tx(self._angle_raw_cmd_msg(0, CarControllerParams.TSS3_LATERAL_REQUEST_PCS)))
+    self.assertTrue(self._tx(self._angle_raw_cmd_msg(0, CarControllerParams.TSS3_LATERAL_REQUEST_PDA)))
 
   def test_lateral_jerk_limit(self):
     for speed in (1., 5., 10., 15., 25., 40.):
@@ -646,23 +669,31 @@ class TestToyotaTss3SafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyT
         self.assertFalse(self._tx(self._angle_raw_cmd_msg(sign * (max_delta_raw + 1))))
 
   def test_angle_reference_restarts_after_request_gap(self):
-    # after 100 ms without requests, the rate limit restarts from the measured angle, clamped to the command range
+    # after 100 ms without requests, the rate limit restarts from the measured angle, clamped to the profile's range
     self._reset_speed_measurement(5.)
     self.safety.set_controls_allowed(True)
     t = 0
-    for measured, gap, restarted in ((30., 100_000, False), (30., 100_001, True), (120., 100_001, True), (-120., 100_001, True)):
-      with self.subTest(measured=measured, gap=gap):
+    cases = (
+      (CarControllerParams.TSS3_LATERAL_REQUEST_PDA, 1745, 30., 100_000, False),
+      (CarControllerParams.TSS3_LATERAL_REQUEST_PDA, 1745, 30., 100_001, True),
+      (CarControllerParams.TSS3_LATERAL_REQUEST_PDA, 1745, 120., 100_001, True),
+      (CarControllerParams.TSS3_LATERAL_REQUEST_PDA, 1745, -120., 100_001, True),
+      (CarControllerParams.TSS3_LATERAL_REQUEST_PCS, 3142, 120., 100_001, True),
+      (CarControllerParams.TSS3_LATERAL_REQUEST_PCS, 3142, 200., 100_001, True),
+    )
+    for lat_id, max_raw, measured, gap, restarted in cases:
+      with self.subTest(lat_id=lat_id, measured=measured, gap=gap):
         t += 1_000_000
         self.safety.set_timer(t)
         self._refresh_stock_08a()
         self._reset_angle_measurement(0.)
-        self.assertTrue(self._request(self._application(lat_active=True)))
+        self.assertTrue(self._request(self._application(lat_request_id=lat_id)))
 
         self._reset_angle_measurement(measured)
-        angle_raw = max(min(self.safety.get_angle_meas_max(), 1745), -1745)
+        angle_raw = max(min(self.safety.get_angle_meas_max(), max_raw), -max_raw)
         self.safety.set_timer(t + gap)
         self._refresh_stock_08a()
-        self.assertEqual(self._request(self._application(angle_raw=angle_raw, lat_active=True)), restarted)
+        self.assertEqual(self._request(self._application(angle_raw=angle_raw, lat_request_id=lat_id)), restarted)
 
     # disengaged probe requests do not hold the rate-limit timer open across engagement
     t += 1_000_000
@@ -834,8 +865,10 @@ class TestToyotaTss3Safety(TestToyotaTss3SafetyBase, common.LongitudinalAccelSaf
   def test_request_schema(self):
     # with lateral and longitudinal control allowed, so each field is checked rather than the controls
     self.safety.set_controls_allowed(True)
-    for lat_active in (False, True):
-      request = self._application(lat_active=lat_active)
+    for lat_id in (CarControllerParams.TSS3_LATERAL_REQUEST_INACTIVE,
+                   CarControllerParams.TSS3_LATERAL_REQUEST_PDA,
+                   CarControllerParams.TSS3_LATERAL_REQUEST_PCS):
+      request = self._application(lat_request_id=lat_id)
       flips = [(index, 0x01) for index in (0, 1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 17, 20, 22, 23, 25, 27)] + [(21, 0x40), (21, 0x80), (26, 0x40), (26, 0x80)]
       flips += [(20, 0x40), (20, 0x80), (20, 0xC0)]
       # LATERAL_REQUEST_ID must match LATERAL_ASSIST_GAIN, and the upper and lower accel requests must match
@@ -846,7 +879,7 @@ class TestToyotaTss3Safety(TestToyotaTss3SafetyBase, common.LongitudinalAccelSaf
         if index < 7:
           # keep the checksum valid, so the field itself is checked
           data[:8] = with_toyota_checksum(0x08A, data[:8])
-        self.assertFalse(self._request(bytes(data)), (lat_active, index, bit))
+        self.assertFalse(self._request(bytes(data)), (lat_id, index, bit))
       self.assertTrue(self._request(request))
 
   def test_gas_pressed_does_not_block_accel(self):

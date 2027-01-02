@@ -21,6 +21,9 @@ class CarControllerParams:
   STEER_ERROR_MAX = 350     # max delta between torque cmd and torque motor
 
   TSS3_TARGET_ANGLE_SCALE_DEG = 1024 / 17870
+  TSS3_LATERAL_REQUEST_INACTIVE = 0
+  TSS3_LATERAL_REQUEST_PCS = 1
+  TSS3_LATERAL_REQUEST_PDA = 19
 
   # Lane Tracing Assist (LTA) control limits
   ANGLE_LIMITS: AngleSteeringLimits | AngleSteeringLimitsVM = AngleSteeringLimits(
@@ -35,12 +38,17 @@ class CarControllerParams:
     ([5, 25], [0.36, 0.26]),
   )
 
-  # TSS3 EPS clamps the LTA target to +/-1745 raw and permits 78 raw counts per
-  # sequence step. At 100 Hz, 39 raw per frame keeps a 2x margin to that bound;
-  # the vehicle-model jerk limit is usually tighter.
+  # TSS3 EPS profile limits:
+  # - PDA (ID 19): +/-1745 raw (100 deg), 157 raw/step, rate fault above 100 deg/s for 395 ms.
+  #   Cap at 90 deg/s (0.9 deg/frame) to stay under the rate fault; switch to PCS when more is needed.
+  # - PCS (ID 1): +/-3142 raw (180 deg), 230 raw/step, 533 deg/s target slew, active down to 0 km/h.
   TSS3_ANGLE_LIMITS: AngleSteeringLimitsVM = AngleSteeringLimitsVM(
     1745 * TSS3_TARGET_ANGLE_SCALE_DEG,
-    MAX_ANGLE_RATE=39 * TSS3_TARGET_ANGLE_SCALE_DEG,
+    MAX_ANGLE_RATE=0.9,
+  )
+  TSS3_PCS_ANGLE_LIMITS: AngleSteeringLimitsVM = AngleSteeringLimitsVM(
+    3142 * TSS3_TARGET_ANGLE_SCALE_DEG,
+    MAX_ANGLE_RATE=78 * TSS3_TARGET_ANGLE_SCALE_DEG,
   )
 
   MAX_LTA_DRIVER_TORQUE_ALLOWANCE = 150  # slightly above steering pressed allows some resistance when changing lanes

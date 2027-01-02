@@ -1,8 +1,9 @@
 import math
+from types import SimpleNamespace
 import numpy as np
 from opendbc.car import Bus, CanData, make_tester_present_msg, rate_limit, structs, ACCELERATION_DUE_TO_GRAVITY, DT_CTRL
 from opendbc.car.lateral import AngleSteeringLimits, apply_meas_steer_torque_limits, apply_std_steer_angle_limits, \
-                                  apply_steer_angle_limits_vm, common_fault_avoidance
+                                  apply_steer_angle_limits_vm, common_fault_avoidance, get_max_angle_delta_vm
 from opendbc.car.carlog import carlog
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.common.filter_simple import FirstOrderFilter, HighPassFilter
@@ -35,6 +36,30 @@ MAX_STEER_RATE_FRAMES = 17  # tx control frames needed before torque can be cut
 
 # EPS allows user torque above threshold for 50 frames before permanently faulting
 MAX_USER_TORQUE = 500
+
+# TSS3 lateral profile switching (PDA ID 19 default, PCS ID 1 for low speed / high angle / high slew)
+TSS3_PCS_MAX_SPEED_KPH = 75.0
+TSS3_PCS_ENTER_ANGLE_DEG = 95.0
+TSS3_PCS_EXIT_ANGLE_DEG = 85.0
+TSS3_PCS_ENTER_LOW_SPEED_KPH = 8.0
+TSS3_PCS_EXIT_LOW_SPEED_KPH = 10.0
+TSS3_PCS_LOW_SPEED_ANGLE_DEG = 5.0
+TSS3_PCS_LOW_SPEED_ERR_DEG = 2.0
+TSS3_PCS_ENTER_RATE_DEG_S = 90.0
+TSS3_PCS_EXIT_RATE_DEG_S = 80.0
+TSS3_PCS_ENTER_RATE_FRAMES = 5   # 50 ms sustained demand above PDA rate cap
+TSS3_PCS_EXIT_HOLD_FRAMES = 30   # 300 ms inside PDA bounds before exiting PCS
+
+# Release TSS3 lateral request before EPS CAFD latches for the ignition cycle
+# (5.0 Nm on PDA, 6.0 Nm on PCS for 480 ms)
+TSS3_PDA_RELEASE_IMMEDIATE_NM = 4.5
+TSS3_PDA_RELEASE_SUSTAINED_NM = 3.8
+TSS3_PDA_RELEASE_SUSTAINED_FRAMES = 20  # 200 ms at 100 Hz
+TSS3_PCS_RELEASE_IMMEDIATE_NM = 3.0
+TSS3_PCS_RELEASE_SUSTAINED_NM = 2.0
+TSS3_PCS_RELEASE_SUSTAINED_FRAMES = 10  # 100 ms at 100 Hz
+TSS3_TORQUE_RELEASE_RESET_NM = 1.5
+TSS3_TORQUE_RELEASE_MIN_FRAMES = 15     # 150 ms of ID 0 to clear EPS counter past signer pipeline
 
 
 def get_safety_CP():
@@ -88,10 +113,114 @@ class CarController(CarControllerBase):
     self.secoc_acc_message_counter = 0
     self.secoc_prev_reset_counter = 0
 
+    self.tss3_pcs_active = False
+    self.tss3_pcs_rate_frames = 0
+    self.tss3_pcs_exit_frames = 0
+    self.tss3_torque_release = False
+    self.tss3_torque_release_frames = 0
+    self.tss3_high_torque_frames = 0
+    self.tss3_lat_request_id = CarControllerParams.TSS3_LATERAL_REQUEST_INACTIVE
+
     if self.CP.flags & ToyotaFlags.TSS3:
       self.signer = SignerTransport(self.packer, stock_longitudinal=not self.CP.openpilotLongitudinalControl)
       # Vehicle model used for lateral limiting
       self.VM = VehicleModel(get_safety_CP())
+      self.tss3_pda_params = SimpleNamespace(STEER_STEP=self.params.STEER_STEP, ANGLE_LIMITS=self.params.TSS3_ANGLE_LIMITS)
+      self.tss3_pcs_params = SimpleNamespace(STEER_STEP=self.params.STEER_STEP, ANGLE_LIMITS=self.params.TSS3_PCS_ANGLE_LIMITS)
+
+  def _update_tss3_torque_release(self, lat_requested: bool, driver_torque_nm: float) -> bool:
+    if not lat_requested:
+      self.tss3_torque_release = False
+      self.tss3_torque_release_frames = 0
+      self.tss3_high_torque_frames = 0
+      return False
+
+    torque = abs(driver_torque_nm)
+    if self.tss3_torque_release:
+      self.tss3_torque_release_frames += 1
+      if self.tss3_torque_release_frames >= TSS3_TORQUE_RELEASE_MIN_FRAMES and torque < TSS3_TORQUE_RELEASE_RESET_NM:
+        self.tss3_torque_release = False
+        self.tss3_torque_release_frames = 0
+        self.tss3_high_torque_frames = 0
+      return self.tss3_torque_release
+
+    if self.tss3_pcs_active:
+      immediate_nm = TSS3_PCS_RELEASE_IMMEDIATE_NM
+      sustained_nm = TSS3_PCS_RELEASE_SUSTAINED_NM
+      sustained_frames = TSS3_PCS_RELEASE_SUSTAINED_FRAMES
+    else:
+      immediate_nm = TSS3_PDA_RELEASE_IMMEDIATE_NM
+      sustained_nm = TSS3_PDA_RELEASE_SUSTAINED_NM
+      sustained_frames = TSS3_PDA_RELEASE_SUSTAINED_FRAMES
+
+    if torque >= immediate_nm:
+      self.tss3_torque_release = True
+      self.tss3_torque_release_frames = 0
+      self.tss3_high_torque_frames = 0
+    elif torque >= sustained_nm:
+      self.tss3_high_torque_frames += 1
+      if self.tss3_high_torque_frames >= sustained_frames:
+        self.tss3_torque_release = True
+        self.tss3_torque_release_frames = 0
+        self.tss3_high_torque_frames = 0
+    else:
+      self.tss3_high_torque_frames = 0
+
+    return self.tss3_torque_release
+
+  def _select_tss3_profile(self, lat_active: bool, v_ego_raw: float, desired_angle: float, measured_angle: float) -> int:
+    if not lat_active:
+      self.tss3_pcs_active = False
+      self.tss3_pcs_rate_frames = 0
+      self.tss3_pcs_exit_frames = 0
+      return CarControllerParams.TSS3_LATERAL_REQUEST_INACTIVE
+
+    v_kph = v_ego_raw * CV.MS_TO_KPH
+    vm_max_rate_deg_s = get_max_angle_delta_vm(max(v_ego_raw, 1.0), self.VM, self.params) / DT_CTRL
+    effective_rate_deg_s = min(abs(desired_angle - self.last_angle) / DT_CTRL, vm_max_rate_deg_s)
+
+    if v_kph >= TSS3_PCS_MAX_SPEED_KPH:
+      self.tss3_pcs_active = False
+      self.tss3_pcs_rate_frames = 0
+      self.tss3_pcs_exit_frames = 0
+    elif self.tss3_pcs_active:
+      self.tss3_pcs_rate_frames = 0
+      can_exit = (
+        abs(self.last_angle) < TSS3_PCS_EXIT_ANGLE_DEG
+        and abs(desired_angle) < TSS3_PCS_EXIT_ANGLE_DEG
+        and abs(measured_angle) < TSS3_PCS_EXIT_ANGLE_DEG
+        and v_kph > TSS3_PCS_EXIT_LOW_SPEED_KPH
+        and effective_rate_deg_s < TSS3_PCS_EXIT_RATE_DEG_S
+      )
+      if can_exit:
+        self.tss3_pcs_exit_frames += 1
+        if self.tss3_pcs_exit_frames >= TSS3_PCS_EXIT_HOLD_FRAMES:
+          self.tss3_pcs_active = False
+          self.tss3_pcs_exit_frames = 0
+      else:
+        self.tss3_pcs_exit_frames = 0
+    else:
+      self.tss3_pcs_exit_frames = 0
+      high_angle = abs(desired_angle) > TSS3_PCS_ENTER_ANGLE_DEG or abs(measured_angle) > TSS3_PCS_ENTER_ANGLE_DEG
+      low_speed_turn = v_kph < TSS3_PCS_ENTER_LOW_SPEED_KPH and (
+        abs(desired_angle) > TSS3_PCS_LOW_SPEED_ANGLE_DEG
+        or abs(measured_angle) > TSS3_PCS_LOW_SPEED_ANGLE_DEG
+        or abs(desired_angle - measured_angle) > TSS3_PCS_LOW_SPEED_ERR_DEG
+      )
+      if effective_rate_deg_s > TSS3_PCS_ENTER_RATE_DEG_S:
+        self.tss3_pcs_rate_frames += 1
+      else:
+        self.tss3_pcs_rate_frames = 0
+
+      if high_angle or low_speed_turn or self.tss3_pcs_rate_frames >= TSS3_PCS_ENTER_RATE_FRAMES:
+        self.tss3_pcs_active = True
+        self.tss3_pcs_rate_frames = 0
+
+    if self.tss3_pcs_active:
+      return CarControllerParams.TSS3_LATERAL_REQUEST_PCS
+    if abs(self.last_angle) > self.params.TSS3_ANGLE_LIMITS.STEER_ANGLE_MAX:
+      return CarControllerParams.TSS3_LATERAL_REQUEST_INACTIVE
+    return CarControllerParams.TSS3_LATERAL_REQUEST_PDA
 
   def update_tss3(self, CC, CS, now_nanos):
     actuators = CC.actuators
@@ -102,14 +231,25 @@ class CarController(CarControllerBase):
 
     # *** steer angle ***
     measured_angle = CS.out.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
+    desired_angle = actuators.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
+    v_kph = CS.out.vEgoRaw * CV.MS_TO_KPH
+    torque_released = self._update_tss3_torque_release(enabled and CC.latActive, CS.out.steeringTorque)
+    max_active_angle = (self.params.TSS3_PCS_ANGLE_LIMITS.STEER_ANGLE_MAX
+                        if v_kph < TSS3_PCS_MAX_SPEED_KPH
+                        else self.params.TSS3_ANGLE_LIMITS.STEER_ANGLE_MAX)
     # the FRC cancels cruise if lateral stays active while the driver turns the wheel past what we can command
-    lat_active = CC.latActive and abs(measured_angle) < self.params.ANGLE_LIMITS.STEER_ANGLE_MAX
+    lat_active = CC.latActive and not torque_released and abs(measured_angle) < max_active_angle
     # only advance the rate limit when a new request will be signed, like panda
     if not CC.enabled or self.signer.request_due(CS, enabled, now_nanos):
       if self.signer.angle_reference_reset(now_nanos):
         self.last_angle = measured_angle
-      self.last_angle = apply_steer_angle_limits_vm(actuators.steeringAngleDeg + CS.out.steeringAngleOffsetDeg, self.last_angle,
-                                                    CS.out.vEgoRaw, measured_angle, lat_active, self.params, self.VM)
+      self.tss3_lat_request_id = self._select_tss3_profile(lat_active, CS.out.vEgoRaw, desired_angle, measured_angle)
+      lat_cmd_active = self.tss3_lat_request_id != CarControllerParams.TSS3_LATERAL_REQUEST_INACTIVE
+      angle_params = (self.tss3_pda_params
+                      if self.tss3_lat_request_id == CarControllerParams.TSS3_LATERAL_REQUEST_PDA
+                      else self.tss3_pcs_params)
+      self.last_angle = apply_steer_angle_limits_vm(desired_angle, self.last_angle, CS.out.vEgoRaw,
+                                                    measured_angle, lat_cmd_active, angle_params, self.VM)
 
     # *** gas and brake ***
     long_active = self.CP.openpilotLongitudinalControl and CC.longActive
@@ -117,11 +257,12 @@ class CarController(CarControllerBase):
 
     set_speed_kph = hud_control.setSpeed * CV.MS_TO_KPH
     set_speed_valid = 0 < set_speed_kph < 250
-    can_sends.extend(self.signer.send(CS, enabled, lat_active, self.last_angle, long_active, self.accel,
+    can_sends.extend(self.signer.send(CS, enabled, self.tss3_lat_request_id, self.last_angle, long_active, self.accel,
                                       set_speed_kph if set_speed_valid else 0.0, now_nanos))
     if not CC.enabled and self.frame % 100 == 0:
       # panda compares inactive requests to the EPS angle, which differs from steeringAngleDeg until the EPS finds its angle
-      probe_angle = float(np.clip(CS.tss3_eps_angle, -self.params.ANGLE_LIMITS.STEER_ANGLE_MAX, self.params.ANGLE_LIMITS.STEER_ANGLE_MAX))
+      max_probe_angle = self.params.TSS3_PCS_ANGLE_LIMITS.STEER_ANGLE_MAX
+      probe_angle = float(np.clip(CS.tss3_eps_angle, -max_probe_angle, max_probe_angle))
       can_sends.extend(self.signer.probe(CS, probe_angle, now_nanos))
     CS.tss3_signer_available = self.signer.available
 
