@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace
 
 from opendbc.can import CANPacker, CANParser
-from opendbc.car import Bus
+from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.structs import CarParams
 from opendbc.car.fw_versions import build_fw_dict
@@ -11,7 +11,7 @@ from opendbc.car.toyota.interface import CarInterface
 from opendbc.car.toyota.radar_interface import TSS3_DIST_INVALID, TSS3_GEOMETRY_MSGS, TSS3_SLOTS, RadarInterface
 from opendbc.car.toyota.tss3 import SIGNER_MAX_PENDING, SIGNER_TIMEOUT_NS, TSS3_AUX_BUS, TSS3_CHASSIS_BUS, TSS3_SOURCE_BUS, \
                                     SignerTransport
-from opendbc.car.toyota.values import CAR, DBC, ToyotaFlags, FW_QUERY_CONFIG, \
+from opendbc.car.toyota.values import CAR, DBC, ToyotaFlags, CarControllerParams, FW_QUERY_CONFIG, \
                                       PLATFORM_CODE_ECUS, FUZZY_EXCLUDED_PLATFORMS, get_platform_codes, match_fw_to_car_fuzzy
 from opendbc.testing import fuzzy_test
 
@@ -375,6 +375,23 @@ class TestToyotaTSS3CarState(unittest.TestCase):
         t += 1_000 * MS
         CS = CI.update([(t, [(0x489, bytes.fromhex(frame), TSS3_SOURCE_BUS)])])
         self.assertAlmostEqual(CS.speedLimit, limit, places=4)
+
+  def test_probe_uses_eps_angle(self):
+    # the EPS reports 0 until it finds its angle after startup, panda compares the probe to that
+    packer = CANPacker(TSS3_PT_DBC)
+    for status, eps_raw in ((0, 0), (1, 215), (1, 4000)):
+      with self.subTest(status=status, eps_raw=eps_raw):
+        CI = CarInterface(CarInterface.get_non_essential_params(CAR.TOYOTA_CAMRY_TSS3))
+        t = 1_000 * MS
+        eps_angle = eps_raw * CarControllerParams.TSS3_TARGET_ANGLE_SCALE_DEG
+        eps_status = packer.make_can_msg("EPS_STATUS", TSS3_CHASSIS_BUS, {"STEER_ANGLE_STATUS": status, "STEER_ANGLE": eps_angle})
+        angle_sensor = packer.make_can_msg("STEER_ANGLE_SENSOR", TSS3_CHASSIS_BUS, {"STEER_ANGLE": 12.0})
+        CI.update([(t, [])])
+        CI.update([(t + 10 * MS, [eps_status, angle_sensor])])
+        CI.CS.out.canValid = True
+        _, sends = CI.apply(structs.CarControl().as_reader(), t + 10 * MS)
+        angle = int.from_bytes(signer_requests(sends)[2][0][5:7], "big", signed=True)
+        self.assertEqual(angle, min(eps_raw, 1745))
 
 
 class TestToyotaTSS3RadarInterface(unittest.TestCase):

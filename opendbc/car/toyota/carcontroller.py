@@ -120,7 +120,9 @@ class CarController(CarControllerBase):
     can_sends.extend(self.signer.send(CS, enabled, lat_active, self.last_angle, long_active, self.accel,
                                       set_speed_kph if set_speed_valid else 0.0, now_nanos))
     if not CC.enabled and self.frame % 100 == 0:
-      can_sends.extend(self.signer.probe(CS, self.last_angle, now_nanos))
+      # panda compares inactive requests to the EPS angle, which differs from steeringAngleDeg until the EPS finds its angle
+      probe_angle = float(np.clip(CS.tss3_eps_angle, -self.params.ANGLE_LIMITS.STEER_ANGLE_MAX, self.params.ANGLE_LIMITS.STEER_ANGLE_MAX))
+      can_sends.extend(self.signer.probe(CS, probe_angle, now_nanos))
     CS.tss3_signer_available = self.signer.available
 
     if CC.cruiseControl.cancel:

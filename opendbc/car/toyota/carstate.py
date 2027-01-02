@@ -62,6 +62,7 @@ class CarState(CarStateBase):
     self.tss3_lkas_hud = {}
     self.tss3_stock_control_request = None
     self.tss3_stock_pcs = False
+    self.tss3_eps_angle = 0.0
     self.tss3_signer_responses = []
     self.tss3_signer_available = False
     self.tss3_signer_request_rejected = False
@@ -102,6 +103,7 @@ class CarState(CarStateBase):
     ret.seatbeltUnlatched = cp.vl["SEATBELT_STATUS"]["SEATBELT_DRIVER_UNLATCHED"] != 0
     ret.carNotReady = cp.vl["READY_STATUS"]["READY_STATUS"] == 0
 
+    self.tss3_eps_angle = cp.vl["EPS_STATUS"]["STEER_ANGLE"]  # 0 until the EPS finds its angle after startup
     steer_angle_valid = cp.vl["EPS_STATUS"]["STEER_ANGLE_STATUS"] == 1
     if steer_angle_valid:
       self._update_angle_offset(ret, cp, cp.vl["EPS_STATUS"]["STEER_ANGLE"])
