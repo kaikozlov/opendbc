@@ -225,7 +225,7 @@ class CarController(CarControllerBase):
   def update_tss3(self, CC, CS, now_nanos):
     actuators = CC.actuators
     hud_control = CC.hudControl
-    # panda forwards the FRC's CONTROL_REQUEST while it requests PCS braking
+    # panda forwards the FRC's CONTROL_REQUEST while it requests PCS braking or steering
     enabled = CC.enabled and not CS.tss3_stock_pcs
     can_sends = self.signer.receive(CS, enabled, now_nanos)
 
