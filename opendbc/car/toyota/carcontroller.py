@@ -230,7 +230,8 @@ class CarController(CarControllerBase):
     can_sends = self.signer.receive(CS, enabled, now_nanos)
 
     # *** steer angle ***
-    measured_angle = CS.out.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
+    # panda compares inactive requests to the EPS angle, which differs from steeringAngleDeg until the offset is learned
+    measured_angle = CS.tss3_eps_angle
     desired_angle = actuators.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
     v_kph = CS.out.vEgoRaw * CV.MS_TO_KPH
     torque_released = self._update_tss3_torque_release(enabled and CC.latActive, CS.out.steeringTorque)

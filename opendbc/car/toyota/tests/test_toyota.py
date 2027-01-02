@@ -407,7 +407,8 @@ class TestToyotaTSS3LateralControl(unittest.TestCase):
             driver_torque: float = 0.0, lat_active: bool = True, enabled: bool = True):
     self.CS.out.canValid = True
     self.CS.out.vEgoRaw = v_kph * CV.KPH_TO_MS
-    self.CS.out.steeringAngleDeg = meas_angle
+    self.CS.tss3_eps_angle = meas_angle
+    self.CS.out.steeringAngleDeg = meas_angle + 0.5  # the offset isn't learned yet
     self.CS.out.steeringAngleOffsetDeg = 0.0
     self.CS.out.steeringTorque = driver_torque
     self.CS.tss3_signer_responses = [signer_response(self.seq)] if self.seq else []
