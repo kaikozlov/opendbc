@@ -125,7 +125,7 @@ def create_tss3_signer_requests(packer, bus: int, signer_sequence: int, applicat
 
 def create_tss3_signer_arm(packer, bus: int, arm: bool):
   # arm: panda publishes openpilot's CONTROL_REQUEST instead of the FRC's, release: the FRC's again
-  return packer.make_can_msg("SIGNER_REQUEST", bus, {"HEADER": 0x07, "DATA_1": 0xC9A800 | int(arm)})
+  return packer.make_can_msg("SIGNER_REQUEST", bus, {"HEADER": 0xC0, "DATA_1": 0xC9A800 | int(arm)})
 
 
 def create_tss3_cruise_display(bus: int, active: bool, initialized: bool, set_speed: int, distance: int) -> CanData:

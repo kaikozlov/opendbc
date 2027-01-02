@@ -38,8 +38,8 @@
   {0x183, 0, 8, .check_relay = true},  /* ACC_CONTROL_2 */ \
 
 #define TOYOTA_TSS3_TX_MSGS \
-  {0x777, 1, 8, .check_relay = false},  /* signer admin */ \
-  {0x777, 0, 8, .check_relay = false},  /* signer requests */ \
+  {0x7A1, 1, 8, .check_relay = false},  /* signer admin */ \
+  {0x7A1, 0, 8, .check_relay = false},  /* signer requests */ \
   {0x08A, 0, 32, .check_relay = true, .disable_static_blocking = true},  /* CONTROL_REQUEST */ \
   {0x412, 0, 8, .check_relay = true},  /* LKAS_HUD */ \
   {0x101, 2, 8, .check_relay = false},  /* BRAKE_MODULE cancel */ \
@@ -426,9 +426,10 @@ static bool toyota_tss3_tx_hook(const CANPacket_t *msg, const LongitudinalLimits
   bool tx = true;
   const uint32_t now = safety_ts;
 
+  // 0x7A1 is the EPS's diagnostic address, only headers that are not valid ISO-TP are allowed on it
   // signer admin: arm or release openpilot's CONTROL_REQUEST
-  if (msg_matches(msg, 0x777U, 1U)) {
-    bool admin = (msg->data[0] == 7U) && (msg->data[1] == 0xC9U) && (msg->data[2] == 0xA8U) && (msg->data[3] <= 1U) &&
+  if (msg_matches(msg, 0x7A1U, 1U)) {
+    bool admin = (msg->data[0] == 0xC0U) && (msg->data[1] == 0xC9U) && (msg->data[2] == 0xA8U) && (msg->data[3] <= 1U) &&
                  (msg->data[4] == 0U) && (msg->data[5] == 0U) && (msg->data[6] == 0U) && (msg->data[7] == 0U);
     if (!admin) {
       tx = false;
@@ -447,7 +448,7 @@ static bool toyota_tss3_tx_hook(const CANPacket_t *msg, const LongitudinalLimits
   }
 
   // signer requests: four fragments of the unsigned CONTROL_REQUEST
-  if (msg_matches(msg, 0x777U, 0U)) {
+  if (msg_matches(msg, 0x7A1U, 0U)) {
     tx = toyota_tss3_request_fragment(msg, long_limits, now);
   }
 

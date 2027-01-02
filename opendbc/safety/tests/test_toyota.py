@@ -445,7 +445,7 @@ class TestToyotaTss3SafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyT
   DBC = TSS3_DBC
   SAFETY_MODEL = CarParams.SafetyModel.toyota
 
-  TX_MSGS = [[0x777, 1], [0x777, 0], [0x08A, 0], [0x101, 2], [0x412, 0]]
+  TX_MSGS = [[0x7A1, 1], [0x7A1, 0], [0x08A, 0], [0x101, 2], [0x412, 0]]
   RELAY_MALFUNCTION_ADDRS = {0: (0x08A, 0x412)}
   STOCK_LONGITUDINAL = False
 
@@ -802,11 +802,11 @@ class TestToyotaTss3SafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyT
     for index in (2, 3):
       bad = [bytearray(bytes(f[0].data)[:8]) for f in frames]
       bad[index][0] ^= 1
-      results = [self.safety.safety_tx_hook(libsafety_py.make_CANPacket(0x777, 0, bytes(d))) for d in bad]
+      results = [self.safety.safety_tx_hook(libsafety_py.make_CANPacket(0x7A1, 0, bytes(d))) for d in bad]
       self.assertFalse(results[index])
 
     for data in (bytes((0x7F, 1, 2, 3, 4, 5, 6, 7)), bytes((0xC0, 1, 2, 3, 4, 5, 6, 7))):
-      self.assertFalse(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(0x777, 0, data)))
+      self.assertFalse(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(0x7A1, 0, data)))
 
     self.assertTrue(all(self.safety.safety_tx_hook(f) for f in frames))
 
@@ -815,10 +815,18 @@ class TestToyotaTss3SafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyT
     for action in (False, True):
       self.assertTrue(self._tx(self._admin_msg(action)))
     for index in (0, 1, 2, 4, 5, 6, 7):
-      data = bytearray((7, 0xC9, 0xA8, 1, 0, 0, 0, 0))
+      data = bytearray((0xC0, 0xC9, 0xA8, 1, 0, 0, 0, 0))
       data[index] ^= 1
-      self.assertFalse(self._tx(libsafety_py.make_CANPacket(0x777, 1, bytes(data))), index)
-    self.assertFalse(self._tx(libsafety_py.make_CANPacket(0x777, 1, bytes((7, 0xC9, 0xA8, 2, 0, 0, 0, 0)))))
+      self.assertFalse(self._tx(libsafety_py.make_CANPacket(0x7A1, 1, bytes(data))), index)
+    self.assertFalse(self._tx(libsafety_py.make_CANPacket(0x7A1, 1, bytes((0xC0, 0xC9, 0xA8, 2, 0, 0, 0, 0)))))
+
+  def test_no_diagnostics_on_signer_address(self):
+    # 0x7A1 is the EPS's diagnostic address, nothing ISO-TP would accept can go out on it
+    self._refresh_stock_08a(arm=True)
+    for header in range(0x40):
+      for dat in (bytes((header, 0x10, 0x02, 0, 0, 0, 0, 0)), bytes((header, 0xC9, 0xA8, 1, 0, 0, 0, 0))):
+        for bus in range(3):
+          self.assertFalse(self._tx(libsafety_py.make_CANPacket(0x7A1, bus, dat)), (header, bus))
 
   def test_watchdog_and_release(self):
     self.assertTrue(self._tx(self._application_msg()))

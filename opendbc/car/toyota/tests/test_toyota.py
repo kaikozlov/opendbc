@@ -35,7 +35,7 @@ MS = 1_000_000
 
 TSS3_EPS_STATUS = bytes.fromhex("000000ffc400201b00ffc0ff9e00003f22000000ff9e007000000000b96152f6")
 TSS3_STOCK_08A = bytes.fromhex("0000000880002d47fe462afe467fff007fffff35c000100064003c005db7797f")
-SIGNER_ARM, SIGNER_RELEASE = bytes.fromhex("07c9a80100000000"), bytes.fromhex("07c9a80000000000")
+SIGNER_ARM, SIGNER_RELEASE = bytes.fromhex("c0c9a80100000000"), bytes.fromhex("c0c9a80000000000")
 SIGNER_TRAILER = {"MSG_CNT_LOWER": 1, "RESET_FLAG": 2, "AUTHENTICATOR": 0x1234567}
 
 
@@ -50,7 +50,7 @@ def signer_response(seq, status=0):
 
 
 def signer_requests(sends):
-  return [(dat, bus) for addr, dat, bus in sends if addr == 0x777 and dat[0] >= 0x80]
+  return [(dat, bus) for addr, dat, bus in sends if addr == 0x7A1 and 0x80 <= dat[0] < 0xC0]
 
 
 def published_requests(sends):
@@ -271,7 +271,7 @@ class TestToyotaTSS3SignerTransport(unittest.TestCase):
     application = b"".join(dat[1:] for dat, _ in fragments)
 
     sends = self.step(signer_state([signer_response(1)]))
-    self.assertEqual(sends[0], (0x777, SIGNER_ARM, TSS3_AUX_BUS))
+    self.assertEqual(sends[0], (0x7A1, SIGNER_ARM, TSS3_AUX_BUS))
     frame = published_requests(sends)[0]
     self.assertEqual(frame[:28], application)
     parser = CANParser(TSS3_PT_DBC, [("CONTROL_REQUEST", float("nan"))], TSS3_CHASSIS_BUS)
@@ -329,7 +329,7 @@ class TestToyotaTSS3SignerTransport(unittest.TestCase):
         self.step()
         self.step(signer_state([signer_response(1)]))
         sends = self.step(**release)
-        assert (0x777, SIGNER_RELEASE, TSS3_AUX_BUS) in sends
+        assert (0x7A1, SIGNER_RELEASE, TSS3_AUX_BUS) in sends
         self.assertEqual((self.signer.active, len(self.signer.pending)), (False, 0))
 
     self.setUp()
@@ -338,7 +338,7 @@ class TestToyotaTSS3SignerTransport(unittest.TestCase):
     self.assertTrue(self.signer.available)
     for _ in range(SIGNER_TIMEOUT_NS // (10 * MS) + 1):
       sends = self.step()
-    assert (0x777, SIGNER_RELEASE, TSS3_AUX_BUS) in sends
+    assert (0x7A1, SIGNER_RELEASE, TSS3_AUX_BUS) in sends
     self.assertFalse(self.signer.available)
 
   def test_rejected_publication_releases_and_rearms(self):
@@ -346,9 +346,9 @@ class TestToyotaTSS3SignerTransport(unittest.TestCase):
     self.step()
     self.step(signer_state([signer_response(1)]))
     sends = self.step(signer_state([signer_response(2)], control_request_rejected=True))
-    self.assertEqual([dat for addr, dat, _ in sends if addr == 0x777 and dat[0] == 0x07], [SIGNER_RELEASE])
+    self.assertEqual([dat for addr, dat, _ in sends if addr == 0x7A1 and dat[0] == 0xC0], [SIGNER_RELEASE])
     self.step()
-    assert (0x777, SIGNER_ARM, TSS3_AUX_BUS) in self.step(signer_state([signer_response(4)]))
+    assert (0x7A1, SIGNER_ARM, TSS3_AUX_BUS) in self.step(signer_state([signer_response(4)]))
 
   def test_angle_reference_reset(self):
     self.assertTrue(self.signer.angle_reference_reset(self.t))
